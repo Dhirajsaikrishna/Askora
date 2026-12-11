@@ -24,6 +24,26 @@ CONSTRAINT_STATEMENTS: tuple[str, ...] = (
         "CREATE CONSTRAINT text_chunk_id_unique IF NOT EXISTS "
         "FOR (c:TextChunk) REQUIRE c.chunk_id IS UNIQUE"
     ),
+    (
+        "CREATE CONSTRAINT rule_entity_id_unique IF NOT EXISTS "
+        "FOR (n:Rule) REQUIRE n.entity_id IS UNIQUE"
+    ),
+    (
+        "CREATE CONSTRAINT attendance_entity_id_unique IF NOT EXISTS "
+        "FOR (n:AttendanceRequirement) REQUIRE n.entity_id IS UNIQUE"
+    ),
+    (
+        "CREATE CONSTRAINT fee_entity_id_unique IF NOT EXISTS "
+        "FOR (n:Fee) REQUIRE n.entity_id IS UNIQUE"
+    ),
+    (
+        "CREATE CONSTRAINT deadline_entity_id_unique IF NOT EXISTS "
+        "FOR (n:Deadline) REQUIRE n.entity_id IS UNIQUE"
+    ),
+    (
+        "CREATE CONSTRAINT program_entity_id_unique IF NOT EXISTS "
+        "FOR (n:Program) REQUIRE n.entity_id IS UNIQUE"
+    ),
 )
 
 FULLTEXT_INDEX_STATEMENT = (

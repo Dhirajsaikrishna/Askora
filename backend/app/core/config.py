@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     ocr_confidence_threshold: float = Field(default=60.0, ge=0.0, le=100.0)
     job_artifacts_dir: str = Field(default="data/jobs")
 
+    # --- Knowledge Graph Extraction & Traversal (Milestone 4) ---
+    graph_extraction_enabled: bool = Field(default=True)
+    graph_max_hops: int = Field(default=2, ge=1, le=3)
+    graph_max_extra_chunks: int = Field(default=3, ge=1, le=10)
+    ollama_graph_timeout_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
+
     @field_validator("ollama_base_url")
     @classmethod
     def strip_trailing_slash(cls, value: str) -> str:

@@ -81,10 +81,13 @@ async def embed_texts(texts: list[str], settings: Settings) -> list[list[float]]
 async def chat_completion(
     messages: list[dict[str, str]],
     settings: Settings,
+    *,
+    response_format: dict | None = None,
+    timeout_seconds: float | None = None,
 ) -> str:
     """Generate a non-streaming completion from Ollama /api/chat."""
     url = f"{settings.ollama_base_url}/api/chat"
-    payload = {
+    payload: dict[str, object] = {
         "model": settings.ollama_llm_model,
         "messages": messages,
         "stream": False,
@@ -93,11 +96,13 @@ async def chat_completion(
             "num_ctx": 4096,
         },
     }
+    if response_format is not None:
+        payload["format"] = response_format
+
+    effective_timeout = timeout_seconds or settings.ollama_chat_timeout_seconds
 
     async def _call_chat() -> httpx.Response:
-        async with httpx.AsyncClient(
-            timeout=settings.ollama_chat_timeout_seconds
-        ) as client:
+        async with httpx.AsyncClient(timeout=effective_timeout) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             return response

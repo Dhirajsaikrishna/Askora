@@ -19,6 +19,7 @@ STEP_ORDER: tuple[str, ...] = (
     "EXTRACTED",
     "CHUNKED",
     "EMBEDDED",
+    "GRAPHED",
     "PENDING_REVIEW",
     "ACTIVE",
 )
@@ -45,6 +46,10 @@ class IngestionJobRecord(BaseModel):
     low_confidence_pages: list[int] = []
     needs_review: bool = False
     chunk_count: int = 0
+    graph_entities_count: int = 0
+    graph_relations_count: int = 0
+    graph_warnings: int = 0
+    graph_warning_messages: list[str] = []
     effective_date: str | None = None
     academic_year: str = "ALL"
     applicable_programs: list[str] = ["ALL"]
@@ -82,6 +87,10 @@ def _row_to_job(row: Any) -> IngestionJobRecord:
         low_confidence_pages=[int(x) for x in json.loads(row["low_confidence_pages_json"])],
         needs_review=bool(row["needs_review"]),
         chunk_count=int(row["chunk_count"]),
+        graph_entities_count=int(row["graph_entities_count"]),
+        graph_relations_count=int(row["graph_relations_count"]),
+        graph_warnings=int(row["graph_warnings"]),
+        graph_warning_messages=[str(x) for x in json.loads(row["graph_warnings_json"] or "[]")],
         effective_date=row["effective_date"],
         academic_year=str(row["academic_year"] or "ALL"),
         applicable_programs=[str(x) for x in json.loads(row["applicable_programs_json"] or '["ALL"]')],
@@ -239,6 +248,10 @@ def update_job_stage(
     low_confidence_pages: list[int] | None = None,
     needs_review: bool | None = None,
     chunk_count: int | None = None,
+    graph_entities_count: int | None = None,
+    graph_relations_count: int | None = None,
+    graph_warnings: int | None = None,
+    graph_warning_messages: list[str] | None = None,
 ) -> IngestionJobRecord:
     """Advance an ingestion job to a completed pipeline stage."""
     now_iso = _utc_now_iso()
@@ -262,6 +275,10 @@ def update_job_stage(
                 low_confidence_pages_json = COALESCE(?, low_confidence_pages_json),
                 needs_review = COALESCE(?, needs_review),
                 chunk_count = COALESCE(?, chunk_count),
+                graph_entities_count = COALESCE(?, graph_entities_count),
+                graph_relations_count = COALESCE(?, graph_relations_count),
+                graph_warnings = COALESCE(?, graph_warnings),
+                graph_warnings_json = COALESCE(?, graph_warnings_json),
                 updated_at = ?
             WHERE job_id = ?
             """,
@@ -273,6 +290,10 @@ def update_job_stage(
                 json.dumps(low_confidence_pages) if low_confidence_pages is not None else None,
                 (1 if needs_review else 0) if needs_review is not None else None,
                 chunk_count,
+                graph_entities_count,
+                graph_relations_count,
+                graph_warnings,
+                json.dumps(graph_warning_messages) if graph_warning_messages is not None else None,
                 now_iso,
                 job_id,
             ),
