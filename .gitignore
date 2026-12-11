@@ -1,0 +1,39 @@
+# Environment and secrets (NEVER commit .env)
+.env
+.env.*
+!.env.example
+
+# Python virtual environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Privacy: real university PDFs must NEVER be committed to Git
+*.pdf
+!data/samples/*.pdf
+data/raw/
+data/uploads/
+data/processed/
+data/jobs/
+data/backups/
+
+# Local databases and logs
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# Frontend (Milestone 6)
+node_modules/
+frontend/dist/
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+data/real_pdfs/

@@ -1,0 +1,298 @@
+"""Protected admin endpoints for document version approval, retirement, and authority policy."""
+
+from dataclasses import asdict
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
+
+from app.api.deps import require_admin
+from app.core.config import Settings, get_settings
+from app.core.errors import AppError
+from app.db.neo4j_repo import (
+    DocumentVersionRecord,
+    approve_version_go_live,
+    list_document_versions,
+    retire_document_version,
+    update_version_metadata_in_neo4j,
+)
+from app.services.auth import AdminUser
+from app.services.authority import (
+    AuthorityPolicyRecord,
+    list_authority_policies,
+    upsert_authority_policy,
+)
+from app.services.jobs import (
+    find_latest_job_by_version_id,
+    sync_version_lifecycle_in_jobs,
+    update_job_version_metadata,
+)
+from app.services.pdf_ingest import validate_governance_metadata
+
+router = APIRouter(prefix="/api/v1/admin", tags=["Admin Versioning & Authority"])
+
+
+class VersionItem(BaseModel):
+    """API schema for a stored DocumentVersion."""
+
+    doc_id: str
+    document_name: str
+    version_id: str
+    version_label: str
+    category: str
+    status: str
+    effective_date: str
+    academic_year: str
+    applicable_programs: list[str]
+    page_count: int
+    chunk_count: int
+    needs_review: bool
+    uploaded_by: str
+    uploaded_at: str
+    approved_by: str | None = None
+    approved_at: str | None = None
+    superseded_by: str | None = None
+    retired_by: str | None = None
+    retired_at: str | None = None
+    retirement_reason: str | None = None
+
+
+class VersionListResponse(BaseModel):
+    """Paginated list of document versions."""
+
+    total: int
+    limit: int
+    offset: int
+    items: list[VersionItem] = Field(default_factory=list)
+
+
+class ApproveVersionRequest(BaseModel):
+    """Admin confirmation payload for atomic Go-Live approval."""
+
+    supersedes_version_id: str | None = Field(default=None, max_length=128)
+    acknowledge_low_confidence: bool = False
+
+
+class RetireVersionRequest(BaseModel):
+    """Payload to withdraw an obsolete or erroneous version."""
+
+    reason: str = Field(default="Withdrawn by administrator", min_length=3, max_length=240)
+
+
+class UpdateVersionMetadataRequest(BaseModel):
+    """Optional governance metadata updates for an existing version."""
+
+    category: str | None = Field(default=None, max_length=48)
+    effective_date: str | None = Field(default=None, max_length=32)
+    academic_year: str | None = Field(default=None, max_length=16)
+    applicable_programs: str | None = Field(default=None, max_length=240)
+
+
+class UpsertAuthorityPolicyRequest(BaseModel):
+    """Admin payload to configure a category's authority rank."""
+
+    rank: int = Field(ge=1, le=1000)
+    description: str = Field(default="", max_length=240)
+
+
+class AuthorityPoliciesResponse(BaseModel):
+    """List of all configured authority ranks."""
+
+    items: list[AuthorityPolicyRecord]
+
+
+def _to_version_item(rec: DocumentVersionRecord) -> VersionItem:
+    return VersionItem(**asdict(rec))
+
+
+@router.get(
+    "/versions",
+    response_model=VersionListResponse,
+    summary="List document versions (paginated)",
+)
+async def get_versions(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    status_filter: Literal["PENDING_REVIEW", "ACTIVE", "SUPERSEDED", "RETIRED"] | None = Query(
+        default=None, alias="status"
+    ),
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> VersionListResponse:
+    """List versions in Neo4j filtered optionally by lifecycle status."""
+    total, items = await list_document_versions(
+        settings=settings,
+        limit=limit,
+        offset=offset,
+        status_filter=status_filter,
+    )
+    return VersionListResponse(
+        total=total,
+        limit=limit,
+        offset=offset,
+        items=[_to_version_item(item) for item in items],
+    )
+
+
+@router.patch(
+    "/versions/{version_id}/metadata",
+    response_model=VersionItem,
+    summary="Update category, effective date, academic year, or applicable programs",
+)
+async def patch_version_metadata(
+    version_id: str,
+    payload: UpdateVersionMetadataRequest,
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> VersionItem:
+    """Update governance metadata on a DocumentVersion in Neo4j and SQLite."""
+    clean_category = (
+        payload.category.strip().lower().replace(" ", "_") if payload.category else None
+    )
+    clean_eff_date = None
+    clean_year = None
+    clean_programs = None
+    if (
+        payload.effective_date is not None
+        or payload.academic_year is not None
+        or payload.applicable_programs is not None
+    ):
+        eff, yr, progs = validate_governance_metadata(
+            effective_date=payload.effective_date,
+            academic_year=payload.academic_year or "ALL",
+            applicable_programs=payload.applicable_programs or "ALL",
+        )
+        if payload.effective_date is not None:
+            clean_eff_date = eff
+        if payload.academic_year is not None:
+            clean_year = yr
+        if payload.applicable_programs is not None:
+            clean_programs = progs
+
+    updated = await update_version_metadata_in_neo4j(
+        settings=settings,
+        version_id=version_id,
+        category=clean_category,
+        effective_date=clean_eff_date,
+        academic_year=clean_year,
+        applicable_programs=clean_programs,
+    )
+    update_job_version_metadata(
+        settings.sqlite_db_path,
+        version_id=version_id,
+        category=clean_category,
+        effective_date=clean_eff_date,
+        academic_year=clean_year,
+        applicable_programs=clean_programs,
+    )
+    return _to_version_item(updated)
+
+
+@router.post(
+    "/versions/{version_id}/approve",
+    response_model=VersionItem,
+    summary="Approve a validated version to go live (atomic transaction)",
+    description=(
+        "Runs ONE Neo4j transaction that activates the PENDING_REVIEW version and optionally "
+        "marks an admin-confirmed older version as SUPERSEDED."
+    ),
+)
+async def approve_version(
+    version_id: str,
+    payload: ApproveVersionRequest,
+    admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> VersionItem:
+    """Approve and atomically publish a version to ACTIVE."""
+    supersedes_id = (
+        payload.supersedes_version_id.strip()
+        if payload.supersedes_version_id and payload.supersedes_version_id.strip()
+        else None
+    )
+    # If not provided in the request body, check if upload recorded a proposed replacement link.
+    if supersedes_id is None:
+        job = find_latest_job_by_version_id(settings.sqlite_db_path, version_id)
+        if job and job.replaces_version_id:
+            supersedes_id = job.replaces_version_id
+
+    activated = await approve_version_go_live(
+        settings=settings,
+        version_id=version_id,
+        admin_username=admin.username,
+        supersedes_version_id=supersedes_id,
+        acknowledge_low_confidence=payload.acknowledge_low_confidence,
+    )
+    sync_version_lifecycle_in_jobs(
+        settings.sqlite_db_path,
+        version_id=version_id,
+        status="ACTIVE",
+        approved_by=activated.approved_by,
+        approved_at=activated.approved_at,
+        superseded_version_id=supersedes_id,
+    )
+    return _to_version_item(activated)
+
+
+@router.post(
+    "/versions/{version_id}/retire",
+    response_model=VersionItem,
+    summary="Retire / withdraw a document version",
+)
+async def retire_version(
+    version_id: str,
+    payload: RetireVersionRequest,
+    admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> VersionItem:
+    """Mark a version RETIRED so students immediately stop retrieving it."""
+    retired = await retire_document_version(
+        settings=settings,
+        version_id=version_id,
+        admin_username=admin.username,
+        reason=payload.reason,
+    )
+    sync_version_lifecycle_in_jobs(
+        settings.sqlite_db_path,
+        version_id=version_id,
+        status="RETIRED",
+        retired_by=retired.retired_by,
+        retired_at=retired.retired_at,
+        retirement_reason=retired.retirement_reason,
+    )
+    return _to_version_item(retired)
+
+
+@router.get(
+    "/authority-policies",
+    response_model=AuthorityPoliciesResponse,
+    summary="List configured category authority ranks",
+)
+def get_authority_policies(
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> AuthorityPoliciesResponse:
+    """View authority rank policy per document category."""
+    return AuthorityPoliciesResponse(items=list_authority_policies(settings.sqlite_db_path))
+
+
+@router.put(
+    "/authority-policies/{category}",
+    response_model=AuthorityPolicyRecord,
+    summary="Create or update a category authority rank",
+)
+def set_authority_policy(
+    category: str,
+    payload: UpsertAuthorityPolicyRequest,
+    admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> AuthorityPolicyRecord:
+    """Configure authority rank for a document category."""
+    if not category.strip():
+        raise AppError(status_code=422, code="INVALID_CATEGORY", message="Category is required.")
+    return upsert_authority_policy(
+        settings.sqlite_db_path,
+        category=category,
+        rank=payload.rank,
+        description=payload.description,
+        updated_by=admin.username,
+    )

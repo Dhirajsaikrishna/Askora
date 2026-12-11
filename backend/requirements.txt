@@ -1,0 +1,14 @@
+# Pinned runtime dependencies for University Student FAQ System (Milestone 2)
+argon2-cffi==25.1.0
+fastapi==0.165.0
+httpx==0.29.0
+neo4j==6.4.1
+pillow==13.0.0
+pwdlib==0.4.2
+pydantic==2.14.4
+pydantic-settings==2.16.3
+pymupdf==2.2
+pytesseract==0.3.13
+python-dotenv==1.2.4
+python-multipart==0.0.34
+uvicorn[standard]==0.55.0
