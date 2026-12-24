@@ -1,0 +1,80 @@
+{
+  "dataset_name": "[REPLACE_WITH_YOUR_UNIVERSITY_EVAL_SET_NAME]",
+  "demonstration_only": false,
+  "notice": "Real-PDF evaluation template. Copy OUTSIDE the Git workspace (e.g. C:\\Users\\dheer\\Documents\\university_eval\\real_questions.json), replace placeholders with 60-100 human-verified questions from your PDFs, and never commit real university PDFs or passages.",
+  "questions": [
+    {
+      "id": "q_01_single_fact",
+      "question": "[REPLACE_WITH_SINGLE_FACT_QUESTION_FROM_YOUR_PDF]",
+      "question_type": "single_fact",
+      "expected_behavior": "answer",
+      "verified_answer": "[REPLACE_WITH_VERIFIED_ANSWER_YOU_CHECKED_IN_THE_PDF]",
+      "supporting_passage": "[REPLACE_WITH_EXACT_PASSAGE_COPIED_FROM_PDF]",
+      "expected_doc": "[REPLACE_WITH_DOCUMENT_TITLE_SUBSTRING]",
+      "expected_pages": [1],
+      "expected_version_label": "v1",
+      "expected_must_mention": ["[KEY_TERM_OR_NUMBER]"],
+      "academic_year": "2025-26",
+      "program": "B.Tech"
+    },
+    {
+      "id": "q_02_multi_rule",
+      "question": "[REPLACE_WITH_MULTI_RULE_OR_EXCEPTION_QUESTION_e.g._condonation_eligibility_fee_deadline]",
+      "question_type": "multi_rule",
+      "expected_behavior": "answer",
+      "verified_answer": "[REPLACE_WITH_VERIFIED_MULTI_RULE_ANSWER]",
+      "supporting_passage": "[REPLACE_WITH_SUPPORTING_PASSAGES]",
+      "expected_doc": "[REPLACE_WITH_DOCUMENT_TITLE_SUBSTRING]",
+      "expected_pages": [1, 2],
+      "expected_version_label": "v1",
+      "expected_must_mention": [],
+      "academic_year": "2025-26",
+      "program": "B.Tech"
+    },
+    {
+      "id": "q_03_missing_information",
+      "question": "[REPLACE_WITH_QUESTION_NOT_COVERED_IN_ANY_UPLOADED_PDF]",
+      "question_type": "missing_information",
+      "expected_behavior": "abstain",
+      "verified_answer": "INSUFFICIENT_EVIDENCE (not stated in uploaded PDFs)",
+      "supporting_passage": "",
+      "expected_doc": null,
+      "expected_pages": [],
+      "expected_must_mention": []
+    },
+    {
+      "id": "q_04_contradiction",
+      "question": "[REPLACE_WITH_QUESTION_WHERE_TWO_EQUAL_RANK_ACTIVE_DOCS_DISAGREE]",
+      "question_type": "contradiction",
+      "expected_behavior": "conflict",
+      "verified_answer": "[REPLACE_WITH_BOTH_CONFLICTING_RULES_AND_CITATIONS]",
+      "supporting_passage": "[REPLACE_WITH_BOTH_PASSAGES]",
+      "expected_doc": "[REPLACE_WITH_DOCUMENT_TITLE_SUBSTRING]",
+      "expected_pages": [1],
+      "expected_must_mention": []
+    },
+    {
+      "id": "q_05_wrong_academic_year",
+      "question": "[REPLACE_WITH_QUESTION_ASKING_ABOUT_A_YEAR_NOT_IN_ACTIVE_DOCS]",
+      "question_type": "wrong_academic_year",
+      "expected_behavior": "abstain",
+      "verified_answer": "Abstain: no active document applies to that academic year",
+      "supporting_passage": "",
+      "expected_doc": null,
+      "expected_pages": [],
+      "academic_year": "2018-19"
+    },
+    {
+      "id": "q_06_version_and_date",
+      "question": "[REPLACE_WITH_QUESTION_SENSITIVE_TO_EFFECTIVE_DATE_OR_SUPERSEDED_VERSION]",
+      "question_type": "version_and_date",
+      "expected_behavior": "answer",
+      "verified_answer": "[REPLACE_WITH_ANSWER_VALID_ON_AS_OF_DATE]",
+      "supporting_passage": "[REPLACE_WITH_ACTIVE_VERSION_PASSAGE]",
+      "expected_doc": "[REPLACE_WITH_DOCUMENT_TITLE_SUBSTRING]",
+      "expected_pages": [1],
+      "expected_version_label": "v2",
+      "as_of_date": "2025-09-01"
+    }
+  ]
+}

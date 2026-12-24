@@ -95,7 +95,7 @@ async def upload_document(
 
     max_bytes = settings.max_upload_mb * 1024 * 1024
     file_bytes = await read_upload_with_size_limit(file, max_bytes)
-    page_count = validate_pdf_bytes_and_structure(file_bytes)
+    page_count = validate_pdf_bytes_and_structure(file_bytes, max_pages=settings.max_pdf_pages)
 
     doc_id = hashlib.sha256(file_bytes).hexdigest()
     version_id = f"{doc_id}:{clean_version}"

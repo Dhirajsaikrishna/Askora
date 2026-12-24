@@ -28,6 +28,7 @@ def _m2_settings(tmp_path: Path, confidence_threshold: float = 60.0) -> Settings
         max_table_chunk_chars=2500,
         ocr_dpi=200,
         ocr_confidence_threshold=confidence_threshold,
+        graph_extraction_enabled=False,
     )
 
 

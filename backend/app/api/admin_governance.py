@@ -12,6 +12,7 @@ from app.core.errors import AppError
 from app.db.neo4j_repo import (
     DocumentVersionRecord,
     approve_version_go_live,
+    get_document_version,
     list_document_versions,
     retire_document_version,
     update_version_metadata_in_neo4j,
@@ -49,6 +50,10 @@ class VersionItem(BaseModel):
     needs_review: bool
     uploaded_by: str
     uploaded_at: str
+    graph_entities_count: int = 0
+    graph_relations_count: int = 0
+    graph_warnings: int = 0
+    graph_warning_messages: list[str] = Field(default_factory=list)
     approved_by: str | None = None
     approved_at: str | None = None
     superseded_by: str | None = None
@@ -134,6 +139,21 @@ async def get_versions(
     )
 
 
+@router.get(
+    "/versions/{version_id}",
+    response_model=VersionItem,
+    summary="Get version details including graph extraction counts and warnings",
+)
+async def get_version_detail(
+    version_id: str,
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> VersionItem:
+    """Return governance metadata, OCR review status, and graph extraction warnings before Go-Live."""
+    rec = await get_document_version(settings=settings, version_id=version_id)
+    return _to_version_item(rec)
+
+
 @router.patch(
     "/versions/{version_id}/metadata",
     response_model=VersionItem,
@@ -209,8 +229,10 @@ async def approve_version(
         if payload.supersedes_version_id and payload.supersedes_version_id.strip()
         else None
     )
-    # If not provided in the request body, check if upload recorded a proposed replacement link.
-    if supersedes_id is None:
+    # Fall back to upload's proposed replacement link ONLY when the field is omitted.
+    # If the client explicitly sends supersedes_version_id: null ("Do not supersede"),
+    # honor that explicit choice instead of reusing a stale replaces_version_id.
+    if "supersedes_version_id" not in payload.model_fields_set:
         job = find_latest_job_by_version_id(settings.sqlite_db_path, version_id)
         if job and job.replaces_version_id:
             supersedes_id = job.replaces_version_id

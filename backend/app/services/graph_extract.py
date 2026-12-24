@@ -9,6 +9,12 @@ Entity Resolution Rule (Adjustment 2):
     collide, while identical rules mentioned across multiple chunks of the same
     version resolve to ONE node with multiple `SUPPORTED_BY` provenance links.
 
+Label Consistency Rule:
+  Any extracted `Rule` or `AttendanceRequirement` mentioning attendance alongside a
+  percentage is deterministically normalized to `AttendanceRequirement` before
+  computing `canonical_key` and `entity_id` so inconsistent LLM labels cannot split
+  one rule into two nodes.
+
 Cross-Chunk Relationship Rule (Adjustment 3):
   - If a relationship's `evidence_quote` is grounded in `source_chunk_id` AND
     explicitly mentions identifying terms/numbers for BOTH source and target
@@ -18,10 +24,12 @@ Cross-Chunk Relationship Rule (Adjustment 3):
     from student retrieval until admin review).
 """
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 import hashlib
 import logging
 import re
+import time
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -40,7 +48,19 @@ ALLOWED_REL_TYPES = frozenset(
 )
 
 _NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?%?")
+_PERCENT_RE = re.compile(r"(?:\b\d+(?:\.\d+)?\s*%|\bpercent\b|\bpercentage\b)", re.IGNORECASE)
 _WORD_RE = re.compile(r"[A-Za-z0-9]{3,}")
+
+# Cheap pre-filter patterns: skip boilerplate/TOC chunks with zero policy signals.
+_PREFILTER_SIGNAL_RE = re.compile(
+    r"(?:\d|%|\b(?:inr|rs|rupees|usd|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|"
+    r"january|february|march|april|june|july|august|september|october|november|december|"
+    r"must|shall|required|require|minimum|maximum|eligible|eligibility|allowed|prohibited|"
+    r"condonation|deadline|due|fee|fine|exempt|exemption|unless|penalty|detained|attendance|"
+    r"rule|policy|exception|supplementary)\b|[₹$])",
+    re.IGNORECASE,
+)
+
 _STOPWORDS = frozenset(
     {
         "the",
@@ -71,26 +91,26 @@ class ExtractedEntityDraft(BaseModel):
     """Schema requested from Ollama for a single domain entity."""
 
     entity_type: Literal["Rule", "AttendanceRequirement", "Fee", "Deadline", "Program"]
-    name: str = Field(min_length=2, max_length=120)
-    summary: str = Field(min_length=2, max_length=300)
-    key_value: str = Field(default="", max_length=80)
-    evidence_quote: str = Field(min_length=4, max_length=280)
+    name: str = Field(min_length=2, max_length=100)
+    summary: str = Field(min_length=2, max_length=120)
+    key_value: str = Field(default="", max_length=60)
+    evidence_quote: str = Field(min_length=4, max_length=160)
 
 
 class ExtractedRelationDraft(BaseModel):
     """Schema requested from Ollama for a single relationship between entities."""
 
-    source_name: str = Field(min_length=2, max_length=120)
+    source_name: str = Field(min_length=2, max_length=100)
     relation_type: Literal["APPLIES_TO", "HAS_DEADLINE", "REQUIRES", "AFFECTS"]
-    target_name: str = Field(min_length=2, max_length=120)
-    evidence_quote: str = Field(min_length=4, max_length=280)
+    target_name: str = Field(min_length=2, max_length=100)
+    evidence_quote: str = Field(min_length=4, max_length=160)
 
 
 class ChunkGraphExtraction(BaseModel):
     """Top-level structured JSON schema passed to Ollama /api/chat `format`."""
 
-    entities: list[ExtractedEntityDraft] = Field(default_factory=list, max_length=12)
-    relations: list[ExtractedRelationDraft] = Field(default_factory=list, max_length=12)
+    entities: list[ExtractedEntityDraft] = Field(default_factory=list, max_length=5)
+    relations: list[ExtractedRelationDraft] = Field(default_factory=list, max_length=5)
 
 
 @dataclass(frozen=True)
@@ -140,11 +160,15 @@ class ResolvedRelation:
 
 @dataclass(frozen=True)
 class DocumentGraphPayload:
-    """Aggregated validated graph for one DocumentVersion plus extraction warnings."""
+    """Aggregated validated graph for one DocumentVersion plus extraction metrics."""
 
     entities: list[ResolvedEntity]
     relations: list[ResolvedRelation]
     warnings: list[str]
+    chunks_total: int = 0
+    chunks_skipped: int = 0
+    chunks_extracted: int = 0
+    elapsed_seconds: float = 0.0
 
     def to_dict(self) -> dict:
         """Serialize for JSON checkpointing in data/jobs/<job_id>/graphed.json."""
@@ -158,6 +182,10 @@ class DocumentGraphPayload:
             ],
             "relations": [asdict(rel) for rel in self.relations],
             "warnings": list(self.warnings),
+            "chunks_total": self.chunks_total,
+            "chunks_skipped": self.chunks_skipped,
+            "chunks_extracted": self.chunks_extracted,
+            "elapsed_seconds": self.elapsed_seconds,
         }
 
     @classmethod
@@ -186,29 +214,53 @@ class DocumentGraphPayload:
             entities=entities,
             relations=relations,
             warnings=[str(w) for w in payload.get("warnings", [])],
+            chunks_total=int(payload.get("chunks_total", 0)),
+            chunks_skipped=int(payload.get("chunks_skipped", 0)),
+            chunks_extracted=int(payload.get("chunks_extracted", 0)),
+            elapsed_seconds=float(payload.get("elapsed_seconds", 0.0)),
         )
 
 
+# Deliberately avoid concrete example values (such as specific degree lists or rupee amounts)
+# because small 3B models can echo prompt examples into JSON output.
 _EXTRACTION_SYSTEM_PROMPT = """You extract factual university policy entities and relationships from ONE document chunk.
 Allowed entity_type values:
-- AttendanceRequirement (e.g. minimum attendance 75%, condonation 65% to 74%)
-- Fee (e.g. late registration fee 500 INR)
-- Deadline (e.g. registration closes November 15)
-- Program (e.g. B.Tech, M.Tech, Undergraduate, ALL)
-- Rule (general policy, eligibility, exam, or exception rule)
+- AttendanceRequirement: a numeric attendance percentage threshold or attendance condonation range stated in the chunk.
+- Fee: a monetary fee, fine, or charge explicitly stated in the chunk.
+- Deadline: a specific due date, closing date, or submission window explicitly stated in the chunk.
+- Program: a specific academic degree or student category explicitly named in the chunk.
+- Rule: a general academic, examination, eligibility, or exception rule stated in the chunk.
 
 Allowed relation_type values:
-- APPLIES_TO (Rule/AttendanceRequirement/Fee -> Program)
-- HAS_DEADLINE (Rule/Fee -> Deadline)
-- REQUIRES (Rule -> AttendanceRequirement/Fee/Rule)
-- AFFECTS (Rule -> AttendanceRequirement/Fee/Deadline/Rule, e.g. medical condonation affects attendance)
+- APPLIES_TO: connects an entity to a Program explicitly named in the chunk.
+- HAS_DEADLINE: connects a Rule or Fee to a Deadline explicitly stated in the chunk.
+- REQUIRES: connects a Rule to an AttendanceRequirement, Fee, or prerequisite Rule.
+- AFFECTS: connects an exception or modifying Rule to another Rule, AttendanceRequirement, Fee, or Deadline.
 
 Strict rules:
-1. Extract ONLY facts explicitly stated in the chunk text. Never invent numbers, dates, or rules.
-2. Every entity and relation MUST include an exact short `evidence_quote` copied verbatim from the chunk text.
-3. For `relation`, `source_name` and `target_name` should match entity `name` values.
-4. If the chunk has no policy facts, return empty lists.
+1. Extract ONLY facts explicitly present in the provided chunk text. Never copy instructions or invent values not in the chunk.
+2. Every entity and relation MUST include an exact short `evidence_quote` (one clause, under 15 words) copied verbatim from the chunk text.
+3. Keep `summary` under 12 words and extract at most 5 key entities and 5 relations per chunk.
+4. Every `source_name` and `target_name` in `relations` must match an extracted entity `name` (or an entity already named in the quote).
+5. If the chunk contains no policy facts, return empty lists.
 """
+
+
+def should_extract_chunk(chunk_text: str) -> bool:
+    """Cheap deterministic pre-filter to skip non-policy/boilerplate chunks before calling Ollama."""
+    stripped = chunk_text.strip()
+    if len(stripped) < 25:
+        return False
+    return _PREFILTER_SIGNAL_RE.search(stripped) is not None
+
+
+def normalize_entity_label(draft: ExtractedEntityDraft) -> str:
+    """Enforce deterministic entity_type assignment for attendance threshold facts."""
+    if draft.entity_type in {"Rule", "AttendanceRequirement"}:
+        combined = f"{draft.name} {draft.summary} {draft.key_value}".lower()
+        if "attendance" in combined and _PERCENT_RE.search(combined):
+            return "AttendanceRequirement"
+    return draft.entity_type
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -255,7 +307,6 @@ def canonical_entity_key(
     if entity_type == "Program":
         return _normalize_program_name(name)
 
-    combined = f"{name} {key_value} {summary}"
     if entity_type == "AttendanceRequirement":
         nums = sorted(_numeric_tokens(f"{key_value} {name}"))
         if not nums:
@@ -265,7 +316,7 @@ def canonical_entity_key(
 
     if entity_type == "Fee":
         clean_name = " ".join(
-            tok for tok in _content_tokens(name) if tok not in {"fee", "inr", "rs", "rupees"}
+            sorted(tok for tok in _content_tokens(name) if tok not in {"fee", "inr", "rs", "rupees"})
         )
         nums = sorted(_numeric_tokens(f"{key_value} {name} {summary}"))
         if clean_name or nums:
@@ -276,7 +327,6 @@ def canonical_entity_key(
         val = _normalize_whitespace(key_value or name)
         return f"deadline:{clean_name}:{val[:40]}"
 
-    # Default for Rule (and fallback): sorted non-stopword tokens of normalized name.
     tokens = sorted(_content_tokens(name))
     if tokens:
         return f"{entity_type.lower()}:{' '.join(tokens)}"
@@ -346,15 +396,11 @@ def _resolve_endpoint_name(
     chunk_name_map: dict[str, ResolvedEntity],
     doc_name_map: dict[str, ResolvedEntity],
 ) -> tuple[ResolvedEntity | None, bool]:
-    """Match a relationship endpoint name first within the chunk, then across document entities.
-
-    Returns (ResolvedEntity | None, grounded_in_current_chunk: bool).
-    """
+    """Match a relationship endpoint name first within the chunk, then across document entities."""
     norm = _normalize_whitespace(raw_name)
     if norm in chunk_name_map:
         return chunk_name_map[norm], True
 
-    # Fuzzy token match inside current chunk first.
     raw_tokens = _content_tokens(raw_name)
     if raw_tokens:
         for ent_name_norm, ent in chunk_name_map.items():
@@ -378,43 +424,42 @@ def validate_and_merge_extractions(
     doc_id: str,
     version_id: str,
     initial_warnings: list[str] | None = None,
+    chunks_total: int = 0,
+    chunks_skipped: int = 0,
+    chunks_extracted: int = 0,
+    elapsed_seconds: float = 0.0,
 ) -> DocumentGraphPayload:
-    """Validate extracted facts against chunk text, resolve duplicate entities, and classify relations.
-
-    `chunk_extractions` is a list of `(chunk_id, page_number, chunk_text, ChunkGraphExtraction)`.
-    """
+    """Validate extracted facts against chunk text, resolve duplicate entities, and classify relations."""
     warnings: list[str] = list(initial_warnings or [])
     entities_by_id: dict[str, ResolvedEntity] = {}
     doc_name_map: dict[str, ResolvedEntity] = {}
     per_chunk_name_maps: dict[str, dict[str, ResolvedEntity]] = {}
 
-    # Pass 1: Validate and resolve all entities across chunks so cross-chunk relations can resolve.
     for chunk_id, page_number, chunk_text, extraction in chunk_extractions:
         chunk_name_map: dict[str, ResolvedEntity] = {}
         per_chunk_name_maps[chunk_id] = chunk_name_map
 
         for draft in extraction.entities:
             if draft.entity_type not in ALLOWED_NODE_LABELS:
-                warnings.append(f"{chunk_id}: skipped unsupported entity_type '{draft.entity_type}'")
+                warnings.append(f"{chunk_id}: skipped unsupported entity_type")
                 continue
             if not is_quote_grounded(draft.evidence_quote, chunk_text):
-                warnings.append(f"{chunk_id}: dropped ungrounded entity '{draft.name}'")
+                warnings.append(f"{chunk_id}: dropped ungrounded entity (quote mismatch)")
                 continue
             if has_ungrounded_numbers(draft, chunk_text):
-                warnings.append(
-                    f"{chunk_id}: dropped entity '{draft.name}' due to ungrounded number"
-                )
+                warnings.append(f"{chunk_id}: dropped entity due to ungrounded number")
                 continue
 
+            resolved_label = normalize_entity_label(draft)
             c_key = canonical_entity_key(
-                draft.entity_type,
+                resolved_label,
                 draft.name,
                 summary=draft.summary,
                 key_value=draft.key_value,
             )
             entity_id = build_deterministic_entity_id(
                 version_id=version_id,
-                entity_type=draft.entity_type,
+                entity_type=resolved_label,
                 canonical_key=c_key,
             )
             prov = ProvenanceRef(
@@ -427,7 +472,7 @@ def validate_and_merge_extractions(
             if existing is None:
                 resolved = ResolvedEntity(
                     entity_id=entity_id,
-                    entity_type=draft.entity_type,
+                    entity_type=resolved_label,
                     canonical_key=c_key,
                     name=draft.name.strip(),
                     summary=draft.summary.strip(),
@@ -452,19 +497,16 @@ def validate_and_merge_extractions(
             doc_name_map[_normalize_whitespace(draft.name)] = resolved
             doc_name_map[_normalize_whitespace(resolved.name)] = resolved
 
-    # Pass 2: Validate and classify relationships (within-chunk vs cross-chunk).
     relations_by_id: dict[str, ResolvedRelation] = {}
     for chunk_id, page_number, chunk_text, extraction in chunk_extractions:
         chunk_name_map = per_chunk_name_maps.get(chunk_id, {})
 
         for rel in extraction.relations:
             if rel.relation_type not in ALLOWED_REL_TYPES:
-                warnings.append(f"{chunk_id}: skipped unsupported relation '{rel.relation_type}'")
+                warnings.append(f"{chunk_id}: skipped unsupported relation")
                 continue
             if not is_quote_grounded(rel.evidence_quote, chunk_text):
-                warnings.append(
-                    f"{chunk_id}: dropped ungrounded relation '{rel.source_name} -> {rel.target_name}'"
-                )
+                warnings.append(f"{chunk_id}: dropped ungrounded relation (quote mismatch)")
                 continue
 
             src_ent, src_in_chunk = _resolve_endpoint_name(
@@ -474,14 +516,11 @@ def validate_and_merge_extractions(
                 rel.target_name, chunk_name_map, doc_name_map
             )
             if src_ent is None or tgt_ent is None:
-                warnings.append(
-                    f"{chunk_id}: skipped dangling relation '{rel.source_name} -> {rel.target_name}'"
-                )
+                warnings.append(f"{chunk_id}: skipped dangling relation (ungrounded endpoint)")
                 continue
             if src_ent.entity_id == tgt_ent.entity_id:
                 continue
 
-            # Explicit rule for extraction_type on same-chunk vs cross-chunk relationships:
             if src_in_chunk and tgt_in_chunk:
                 extraction_type = "extracted"
                 review_status = "approved"
@@ -521,6 +560,10 @@ def validate_and_merge_extractions(
         entities=list(entities_by_id.values()),
         relations=list(relations_by_id.values()),
         warnings=warnings,
+        chunks_total=chunks_total or len(chunk_extractions),
+        chunks_skipped=chunks_skipped,
+        chunks_extracted=chunks_extracted,
+        elapsed_seconds=round(elapsed_seconds, 2),
     )
 
 
@@ -531,7 +574,7 @@ async def extract_chunk_graph_with_ollama(
     settings: Settings,
 ) -> tuple[ChunkGraphExtraction | None, str | None]:
     """Call Ollama structured outputs for one chunk; return (extraction, warning_if_failed)."""
-    if len(chunk_text.strip()) < 25:
+    if not should_extract_chunk(chunk_text):
         return ChunkGraphExtraction(), None
 
     messages = [
@@ -549,9 +592,10 @@ async def extract_chunk_graph_with_ollama(
             settings,
             response_format=schema,
             timeout_seconds=settings.ollama_graph_timeout_seconds,
+            num_ctx=2048,
+            num_predict=700,
         )
     except AppError:
-        # Propagate Ollama 503 service unavailability so background job fails at GRAPHED and can resume.
         raise
 
     try:
@@ -572,39 +616,98 @@ async def extract_and_validate_document_graph(
     doc_id: str,
     version_id: str,
     settings: Settings,
+    existing_chunk_results: dict[str, dict] | None = None,
+    on_chunk_done: Callable[[str, dict | None, int, int, int], None] | None = None,
 ) -> DocumentGraphPayload:
-    """Extract, validate, and deduplicate graph facts for all chunks of a DocumentVersion."""
+    """Extract, validate, and deduplicate graph facts with per-chunk checkpointing and pre-filter."""
     if not settings.graph_extraction_enabled:
-        return DocumentGraphPayload(entities=[], relations=[], warnings=[])
+        return DocumentGraphPayload(
+            entities=[],
+            relations=[],
+            warnings=[],
+            chunks_total=len(chunks),
+            chunks_skipped=len(chunks),
+            chunks_extracted=0,
+        )
 
+    started = time.perf_counter()
+    cached = dict(existing_chunk_results or {})
     parsed_chunks: list[tuple[str, int, str, ChunkGraphExtraction]] = []
     warnings: list[str] = []
+    chunks_total = len(chunks)
+    chunks_skipped = 0
+    chunks_extracted = 0
 
-    for chunk_id, page_number, chunk_text in chunks:
+    for idx, (chunk_id, page_number, chunk_text) in enumerate(chunks, start=1):
+        if chunk_id in cached:
+            entry = cached[chunk_id]
+            if entry.get("skipped"):
+                chunks_skipped += 1
+            elif entry.get("warning"):
+                warnings.append(str(entry["warning"]))
+            elif entry.get("extraction") is not None:
+                parsed_chunks.append(
+                    (
+                        chunk_id,
+                        page_number,
+                        chunk_text,
+                        ChunkGraphExtraction.model_validate(entry["extraction"]),
+                    )
+                )
+                chunks_extracted += 1
+            if on_chunk_done:
+                on_chunk_done(chunk_id, None, idx, chunks_total, chunks_skipped)
+            continue
+
+        if not should_extract_chunk(chunk_text):
+            chunks_skipped += 1
+            checkpoint_entry = {"skipped": True, "extraction": None, "warning": None}
+            if on_chunk_done:
+                on_chunk_done(chunk_id, checkpoint_entry, idx, chunks_total, chunks_skipped)
+            continue
+
         extraction, warning = await extract_chunk_graph_with_ollama(
             chunk_id=chunk_id,
             chunk_text=chunk_text,
             settings=settings,
         )
+        chunks_extracted += 1
         if warning:
             warnings.append(warning)
         if extraction is not None:
             parsed_chunks.append((chunk_id, page_number, chunk_text, extraction))
 
+        checkpoint_entry = {
+            "skipped": False,
+            "extraction": extraction.model_dump() if extraction is not None else None,
+            "warning": warning,
+        }
+        if on_chunk_done:
+            on_chunk_done(chunk_id, checkpoint_entry, idx, chunks_total, chunks_skipped)
+
+    elapsed = time.perf_counter() - started
     payload = validate_and_merge_extractions(
         chunk_extractions=parsed_chunks,
         doc_id=doc_id,
         version_id=version_id,
         initial_warnings=warnings,
+        chunks_total=chunks_total,
+        chunks_skipped=chunks_skipped,
+        chunks_extracted=chunks_extracted,
+        elapsed_seconds=elapsed,
     )
     logger.info(
         "Validated document graph",
         extra={
             "context": {
                 "version_id": version_id[:20],
+                "chunks_total": chunks_total,
+                "chunks_skipped": chunks_skipped,
+                "chunks_extracted": chunks_extracted,
                 "entities": len(payload.entities),
                 "relations": len(payload.relations),
                 "warnings": len(payload.warnings),
+                "elapsed_seconds": payload.elapsed_seconds,
             }
         },
     )

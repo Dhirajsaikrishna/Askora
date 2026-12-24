@@ -16,6 +16,7 @@ SKIP_DIRS = {
     "venv",
     "__pycache__",
     ".pytest_cache",
+    ".pytest_tmp",
     "node_modules",
     "dist",
     "logs",

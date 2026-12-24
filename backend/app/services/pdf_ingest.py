@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 import hashlib
 import logging
+import math
 from pathlib import Path
 import re
 import uuid
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 _READ_CHUNK_BYTES = 64 * 1024
 _MIN_DIGITAL_PAGE_CHARS = 20
+_MAX_OCR_PIXELS = 16_000_000
 _VERSION_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _CATEGORY_RE = re.compile(r"^[A-Za-z0-9 _-]{1,48}$")
 _ACADEMIC_YEAR_RE = re.compile(r"^(?:ALL|\d{4}(?:-\d{2,4})?)$", re.IGNORECASE)
@@ -144,8 +146,8 @@ async def read_upload_with_size_limit(file: UploadFile, max_bytes: int) -> bytes
     return b"".join(chunks)
 
 
-def validate_pdf_bytes_and_structure(file_bytes: bytes) -> int:
-    """Verify real PDF signature, parseability, non-encryption, and non-zero page count."""
+def validate_pdf_bytes_and_structure(file_bytes: bytes, *, max_pages: int = 250) -> int:
+    """Verify real PDF signature, parseability, non-encryption, page count, and page cap."""
     if len(file_bytes) < 8:
         raise AppError(
             status_code=400,
@@ -180,6 +182,12 @@ def validate_pdf_bytes_and_structure(file_bytes: bytes) -> int:
                 status_code=422,
                 code="EMPTY_PDF",
                 message="The uploaded PDF contains zero pages.",
+            )
+        if doc.page_count > max_pages:
+            raise AppError(
+                status_code=422,
+                code="TOO_MANY_PAGES",
+                message=f"PDF has {doc.page_count} pages, exceeding the maximum allowed {max_pages} pages.",
             )
         return int(doc.page_count)
     finally:
@@ -301,7 +309,7 @@ async def extract_document_pages(
     file_bytes: bytes, settings: Settings
 ) -> tuple[int, list[ExtractedPage]]:
     """Extract text & tables per page, running Tesseract OCR on pages without selectable text."""
-    page_count = validate_pdf_bytes_and_structure(file_bytes)
+    page_count = validate_pdf_bytes_and_structure(file_bytes, max_pages=settings.max_pdf_pages)
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     tesseract_cmd: str | None = None
     extracted: list[ExtractedPage] = []
@@ -342,7 +350,14 @@ async def extract_document_pages(
                         ),
                     )
 
-            pix = page.get_pixmap(dpi=settings.ocr_dpi, alpha=False)
+            # Guard against huge MediaBox decompression bombs by capping total rendered OCR pixels.
+            zoom = float(settings.ocr_dpi) / 72.0
+            est_width = max(page.rect.width, 1.0) * zoom
+            est_height = max(page.rect.height, 1.0) * zoom
+            est_pixels = est_width * est_height
+            if est_pixels > _MAX_OCR_PIXELS:
+                zoom *= math.sqrt(_MAX_OCR_PIXELS / est_pixels)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
             pil_image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
             ocr_result = await asyncio.to_thread(
                 ocr_pil_image,

@@ -99,6 +99,9 @@ def init_sqlite_db(db_path: str) -> None:
                 graph_relations_count INTEGER NOT NULL DEFAULT 0,
                 graph_warnings INTEGER NOT NULL DEFAULT 0,
                 graph_warnings_json TEXT NOT NULL DEFAULT '[]',
+                graph_chunks_done INTEGER NOT NULL DEFAULT 0,
+                graph_chunks_total INTEGER NOT NULL DEFAULT 0,
+                graph_chunks_skipped INTEGER NOT NULL DEFAULT 0,
                 effective_date TEXT,
                 academic_year TEXT NOT NULL DEFAULT 'ALL',
                 applicable_programs_json TEXT NOT NULL DEFAULT '["ALL"]',
@@ -150,6 +153,9 @@ def init_sqlite_db(db_path: str) -> None:
         _ensure_column(conn, "ingestion_jobs", "graph_relations_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "ingestion_jobs", "graph_warnings", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "ingestion_jobs", "graph_warnings_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "ingestion_jobs", "graph_chunks_done", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "ingestion_jobs", "graph_chunks_total", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "ingestion_jobs", "graph_chunks_skipped", "INTEGER NOT NULL DEFAULT 0")
 
         now_iso = datetime.now(timezone.utc).isoformat()
         for category, rank, description in DEFAULT_AUTHORITY_POLICIES:

@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     ollama_embed_model: str = Field(default="nomic-embed-text")
     ollama_embed_dimensions: int = Field(default=768, ge=64, le=4096)
     ollama_timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
-    ollama_embed_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    ollama_embed_timeout_seconds: float = Field(default=120.0, gt=0.0, le=300.0)
     ollama_chat_timeout_seconds: float = Field(default=90.0, gt=0.0, le=600.0)
     ollama_max_retries: int = Field(default=2, ge=0, le=5)
 
@@ -51,9 +51,10 @@ class Settings(BaseSettings):
     sqlite_db_path: str = Field(default="data/app.db")
     upload_dir: str = Field(default="data/uploads")
     max_upload_mb: int = Field(default=20, ge=1, le=100)
+    max_pdf_pages: int = Field(default=250, ge=1, le=2000)
     admin_session_ttl_minutes: int = Field(default=480, ge=5, le=10080)
     login_rate_limit_max_attempts: int = Field(default=5, ge=1, le=100)
-    login_rate_limit_window_seconds: int = Field(default=900, ge=10, le=86400)
+    login_rate_limit_window_seconds: int = Field(default=120, ge=10, le=86400)
     chunk_size_chars: int = Field(default=1000, ge=200, le=4000)
     chunk_overlap_chars: int = Field(default=150, ge=0, le=1000)
     max_table_chunk_chars: int = Field(default=2500, ge=400, le=8000)
@@ -69,7 +70,7 @@ class Settings(BaseSettings):
     graph_extraction_enabled: bool = Field(default=True)
     graph_max_hops: int = Field(default=2, ge=1, le=3)
     graph_max_extra_chunks: int = Field(default=3, ge=1, le=10)
-    ollama_graph_timeout_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
+    ollama_graph_timeout_seconds: float = Field(default=180.0, gt=0.0, le=300.0)
 
     @field_validator("ollama_base_url")
     @classmethod

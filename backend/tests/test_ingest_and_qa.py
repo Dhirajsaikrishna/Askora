@@ -24,6 +24,7 @@ def _m1_settings(tmp_path: Path, max_upload_mb: int = 20) -> Settings:
         ollama_embed_dimensions=768,
         chunk_size_chars=400,
         chunk_overlap_chars=50,
+        graph_extraction_enabled=False,
     )
 
 

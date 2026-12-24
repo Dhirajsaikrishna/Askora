@@ -18,7 +18,7 @@ def _auth_settings(tmp_path: Path, max_attempts: int = 3) -> Settings:
         upload_dir=str(tmp_path / "uploads"),
         neo4j_password="test-only-local-password",
         login_rate_limit_max_attempts=max_attempts,
-        login_rate_limit_window_seconds=900,
+        login_rate_limit_window_seconds=120,
         admin_session_ttl_minutes=60,
     )
 
@@ -101,15 +101,33 @@ def test_expired_session_is_rejected(tmp_path: Path) -> None:
 
 
 def test_login_rate_limiting_blocks_brute_force(tmp_path: Path) -> None:
-    """Repeated failed logins must trigger 429 RATE_LIMIT_EXCEEDED."""
-    settings = _auth_settings(tmp_path, max_attempts=3)
+    """Repeated continuous failed logins must trigger 429 RATE_LIMIT_EXCEEDED for 2 mins."""
+    settings = _auth_settings(tmp_path, max_attempts=5)
     create_or_update_admin(settings.sqlite_db_path, "admin_user", "StrongPass123!")
 
     app = create_app(settings=settings)
     app.dependency_overrides[get_settings] = lambda: settings
     client = TestClient(app)
 
-    for _ in range(3):
+    # 2 failures followed by a successful login must reset the continuous failure streak.
+    for _ in range(2):
+        assert (
+            client.post(
+                "/api/v1/admin/login",
+                data={"username": "admin_user", "password": "WrongPassword99"},
+            ).status_code
+            == 401
+        )
+    assert (
+        client.post(
+            "/api/v1/admin/login",
+            data={"username": "admin_user", "password": "StrongPass123!"},
+        ).status_code
+        == 200
+    )
+
+    # 5 continuous wrong attempts trigger the 120s rate limit on the next attempt.
+    for _ in range(5):
         bad_res = client.post(
             "/api/v1/admin/login",
             data={"username": "admin_user", "password": "WrongPassword99"},
@@ -121,4 +139,9 @@ def test_login_rate_limiting_blocks_brute_force(tmp_path: Path) -> None:
         data={"username": "admin_user", "password": "StrongPass123!"},
     )
     assert blocked_res.status_code == 429
-    assert blocked_res.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+    err = blocked_res.json()["error"]
+    assert err["code"] == "RATE_LIMIT_EXCEEDED"
+    assert "Try again in" in err["message"]
+    retry_secs = err["details"]["retry_after_seconds"]
+    assert isinstance(retry_secs, int)
+    assert 1 <= retry_secs <= 120

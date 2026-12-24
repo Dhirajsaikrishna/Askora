@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.admin_auth import router as admin_auth_router
 from app.api.admin_docs import router as admin_docs_router
 from app.api.admin_governance import router as admin_governance_router
+from app.api.admin_graph import router as admin_graph_router
 from app.api.health import router as health_router
 from app.api.qa import router as qa_router
 from app.core.config import Settings, get_settings
@@ -81,6 +82,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["X-Frame-Options"] = "DENY"
             response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
             response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+            if request.url.path.startswith("/api/v1/admin"):
+                response.headers["Cache-Control"] = "no-store"
 
             logger.info(
                 "HTTP request completed",
@@ -102,6 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin_auth_router)
     app.include_router(admin_docs_router)
     app.include_router(admin_governance_router)
+    app.include_router(admin_graph_router)
     app.include_router(qa_router)
     return app
 

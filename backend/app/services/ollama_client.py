@@ -14,7 +14,8 @@ from app.services.health import retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
-_EMBED_BATCH_SIZE = 16
+# Small batch size prevents Ollama /api/embed ReadTimeout on CPU when chunks are large tables.
+_EMBED_BATCH_SIZE = 4
 
 
 async def embed_texts(texts: list[str], settings: Settings) -> list[list[float]]:
@@ -84,17 +85,23 @@ async def chat_completion(
     *,
     response_format: dict | None = None,
     timeout_seconds: float | None = None,
+    num_ctx: int = 4096,
+    num_predict: int | None = None,
 ) -> str:
     """Generate a non-streaming completion from Ollama /api/chat."""
     url = f"{settings.ollama_base_url}/api/chat"
+    options: dict[str, object] = {
+        "temperature": 0.0,
+        "num_ctx": num_ctx,
+    }
+    if num_predict is not None:
+        options["num_predict"] = num_predict
+
     payload: dict[str, object] = {
         "model": settings.ollama_llm_model,
         "messages": messages,
         "stream": False,
-        "options": {
-            "temperature": 0.0,
-            "num_ctx": 4096,
-        },
+        "options": options,
     }
     if response_format is not None:
         payload["format"] = response_format

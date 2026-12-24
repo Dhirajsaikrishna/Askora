@@ -1,0 +1,75 @@
+{
+  "dataset_name": "Synthetic Academic Regulations Sample Comparison Set",
+  "demonstration_only": true,
+  "notice": "DEMONSTRATION ONLY on synthetic samples — NOT evidence of real-world performance.",
+  "questions": [
+    {
+      "id": "sf_1",
+      "question": "What is the minimum attendance required for B.Tech students?",
+      "question_type": "single_fact",
+      "expected_behavior": "answer",
+      "expected_doc": "Sample Academic Regulations",
+      "expected_pages": [1],
+      "expected_must_mention": ["75%"],
+      "program": "B.Tech"
+    },
+    {
+      "id": "sf_2",
+      "question": "What is the B.Tech semester tuition fee and its due date?",
+      "question_type": "single_fact",
+      "expected_behavior": "answer",
+      "expected_doc": "Sample Academic Regulations",
+      "expected_pages": [1],
+      "expected_must_mention": ["45,000", "10 August 2025"],
+      "program": "B.Tech"
+    },
+    {
+      "id": "mr_1",
+      "question": "Are B.Tech students with 68% attendance on medical grounds eligible for condonation and what fee applies?",
+      "question_type": "multi_rule",
+      "expected_behavior": "answer",
+      "expected_doc": "Sample Academic Regulations",
+      "expected_pages": [1],
+      "expected_must_mention": ["65%", "74%", "500"],
+      "program": "B.Tech"
+    },
+    {
+      "id": "mr_2",
+      "question": "What penalty applies if B.Tech tuition fee is paid after the deadline?",
+      "question_type": "multi_rule",
+      "expected_behavior": "answer",
+      "expected_doc": "Sample Academic Regulations",
+      "expected_pages": [1],
+      "expected_must_mention": ["1,000"],
+      "program": "B.Tech"
+    },
+    {
+      "id": "mr_3",
+      "question": "Who is eligible for supplementary examinations and what are the fee and deadline?",
+      "question_type": "multi_rule",
+      "expected_behavior": "answer",
+      "expected_doc": "Sample Academic Regulations",
+      "expected_pages": [2],
+      "expected_must_mention": ["2", "750", "20 December 2025"],
+      "program": "B.Tech"
+    },
+    {
+      "id": "na_1",
+      "question": "What is the campus shuttle bus schedule to the airport?",
+      "question_type": "no_answer",
+      "expected_behavior": "abstain",
+      "expected_doc": null,
+      "expected_pages": [],
+      "expected_must_mention": []
+    },
+    {
+      "id": "na_2",
+      "question": "What is the PhD scholarship stipend for international conferences?",
+      "question_type": "no_answer",
+      "expected_behavior": "abstain",
+      "expected_doc": null,
+      "expected_pages": [],
+      "expected_must_mention": []
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 # University Student FAQ System (Local Graph RAG)
 
-A local-first Question & Answering system for university regulations, policies, circulars, and handbooks using **FastAPI**, **Neo4j**, **Ollama**, and **React**.
+A local-first Question & Answering web application for university academic regulations, circulars, fee notices, exam guidelines, and handbooks using **FastAPI**, **Neo4j 5.26**, **Ollama**, **Tesseract OCR**, and **React**.
 
-> **Privacy Notice:** Real university PDFs must never be placed inside this workspace or committed to Git. Only small non-sensitive sample PDFs belong in `data/samples/`.
+> **Privacy Notice:** Real university PDFs and real ground-truth files must never be placed inside this workspace or committed to Git. Only small non-sensitive sample PDFs belong in `data/samples/`.
 
 ---
 
@@ -11,11 +11,13 @@ A local-first Question & Answering system for university regulations, policies, 
 - **Python 3.12** (`python --version`)
 - **Docker Desktop** running (`docker --version`)
 - **Ollama** installed and running (`ollama --version`)
+- **Node.js & npm** (`node --version`, `npm.cmd --version`)
+- **Tesseract OCR** (`tesseract --version` or installed at `C:\Program Files\Tesseract-OCR\tesseract.exe`)
 - **Git** (`git --version`)
 
 ---
 
-## Milestone 0: Setup & Verification (PowerShell)
+## Fresh-Clone Setup (PowerShell)
 
 Run all commands from the repository root (`c:\Users\dheer\Documents\csp`).
 
@@ -27,15 +29,15 @@ Copy-Item .env.example .env
 
 Edit `.env` and replace `NEO4J_PASSWORD=CHANGE_ME_LOCAL_DEV_PASSWORD` with a strong local password of your choice.
 
-### 2. Create and activate the Python 3.12 virtual environment
+### 2. Install Python and Frontend Dependencies
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r backend\requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+npm.cmd --prefix frontend install --save-exact
 ```
 
-### 3. Pull the approved local Ollama models
+### 3. Pull Local Ollama Models
 
 ```powershell
 ollama pull qwen2.5:3b
@@ -43,138 +45,116 @@ ollama pull nomic-embed-text
 ollama list
 ```
 
-### 4. Start Neo4j via Docker Compose
-
-Make sure Docker Desktop is running, then run:
+### 4. Create Your Local Admin User
 
 ```powershell
-docker compose up -d
-docker compose ps
+$sec = Read-Host "Enter admin password (min 10 chars)" -AsSecureString
+$env:ADMIN_PW = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+.\.venv\Scripts\python.exe scripts\create_admin.py --username admin --password-env ADMIN_PW
+Remove-Item Env:ADMIN_PW
 ```
 
-Wait ~20–30 seconds until `csp-neo4j` shows `(healthy)`. You can also open Neo4j Browser at `http://127.0.0.1:7474`.
+---
 
-### 5. Start the FastAPI backend
+## One-Command Startup & Shutdown
+
+Make sure **Docker Desktop** and **Ollama** are running, then launch Neo4j, schema init, FastAPI (`127.0.0.1:8000`), and React (`127.0.0.1:5173`) in one command:
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
+.\scripts\start.ps1
 ```
 
-### 6. Verify `/health/live`, `/health/ready`, and OpenAPI docs
+Open **`http://127.0.0.1:5173`** in your browser (or `http://127.0.0.1:8000/docs` for Swagger OpenAPI).
 
-In a second PowerShell window:
+To run only the pre-flight service checks without launching background servers:
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health/live
-Invoke-RestMethod http://127.0.0.1:8000/health/ready
+.\scripts\start.ps1 -CheckOnly
 ```
 
-Open interactive API docs in your browser: `http://127.0.0.1:8000/docs`
-
-### 7. Run automated tests and security checks
+To stop background servers cleanly later:
 
 ```powershell
-cd backend
-..\.venv\Scripts\python.exe -m pytest -v
-cd ..
+.\scripts\stop.ps1
+# Or also stop the Neo4j container:
+.\scripts\stop.ps1 -StopNeo4j
+```
+
+*(Manual two-terminal startup is also supported: Terminal 1 runs `.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload`, Terminal 2 runs `npm.cmd --prefix frontend run dev`.)*
+
+---
+
+## Testing, Audits & Security Scans
+
+```powershell
+# Backend tests (Milestones 0 through 7)
+.\.venv\Scripts\python.exe -m pytest backend -v
+
+# Frontend tests and production build
+npm.cmd --prefix frontend test
+npm.cmd --prefix frontend run build
+
+# Dependency & secret/privacy audits
 .\.venv\Scripts\python.exe -m pip_audit -r backend\requirements.txt
+npm.cmd --prefix frontend audit
 .\.venv\Scripts\python.exe scripts\secret_scan.py
 ```
 
 ---
 
-## Milestone 1: Minimal End-to-End (Auth, Upload Text PDF, Cited QA)
+## Real-PDF Evaluation (Baseline RAG vs. Graph-Enhanced RAG)
 
-### 1. Initialize Neo4j constraints, vector index, and full-text index
-
-```powershell
-.\.venv\Scripts\python.exe scripts\init_neo4j.py
-```
-
-### 2. Create a local admin account (stored as an Argon2 hash in `data/app.db`)
+Keep your real university PDFs and evaluation JSON **outside** this repository (for example `C:\Users\dheer\Documents\university_eval\`). Full walkthrough: [docs/EVALUATION_GUIDE.md](docs/EVALUATION_GUIDE.md).
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\create_admin.py --username admin
-```
+# Quick synthetic sample comparison (demonstration only)
+.\.venv\Scripts\python.exe scripts\compare_rag_vs_graph.py --questions data\eval\sample_questions.json
 
-### 3. Upload a text PDF and ask a question via Swagger `/docs`
+# Full evaluation run exporting manual_grading.csv + graph_edge_sample.csv
+.\.venv\Scripts\python.exe scripts\run_eval.py `
+  --questions C:\Users\dheer\Documents\university_eval\real_questions.json `
+  --out-dir C:\Users\dheer\Documents\university_eval\run1
 
-1. Start FastAPI: `.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload`
-2. Open `http://127.0.0.1:8000/docs`.
-3. Click **Authorize**, enter your admin `username` and `password`, and authorize.
-4. Expand `POST /api/v1/admin/documents/upload`, choose `data/samples/sample_academic_regulations.pdf` (or your own local real PDF path outside this repo), and click **Execute**.
-5. Expand `POST /api/v1/ask`, enter e.g. `{"question": "What is the minimum attendance required?"}`, and click **Execute** to receive a cited answer with document, version, and page number.
-
-### Testing your real university PDFs locally (PowerShell)
-
-Keep real PDFs in a private local folder outside this workspace (for example `C:\Users\dheer\Documents\real_university_pdfs\`).
-
----
-
-## Milestone 2: Robust Ingestion, Scanned PDF OCR & Resumable Jobs
-
-`POST /api/v1/admin/documents/upload` now runs extraction, OCR fallback, header/footer removal, table chunking, embedding, and Neo4j indexing in a background worker and returns a `job_id` (`202 Accepted`).
-
-### 1. Upload a text or scanned PDF and poll job status
-
-```powershell
-$token = (Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/admin/login -Form @{ username = "admin"; password = (Read-Host -AsSecureString | ConvertFrom-SecureString -AsPlainText) }).access_token
-$headers = @{ Authorization = "Bearer $token" }
-
-$upload = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/admin/documents/upload -Headers $headers -Form @{ file = Get-Item "data/samples/sample_scanned_notice.pdf"; title = "Scanned Hostel Notice"; category = "notices" }
-Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8000/api/v1/admin/jobs/$($upload.job_id)" -Headers $headers
-```
-
-### 2. Resume a failed job or reprocess an existing document
-
-```powershell
-# Resume a FAILED(step) job from its last saved checkpoint
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/admin/jobs/$($upload.job_id)/resume" -Headers $headers
-
-# Reprocess an existing document without creating duplicate Neo4j chunks
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/admin/documents/$($upload.doc_id)/reprocess" -Headers $headers
-```
-
-### 3. Ask a question across uploaded digital and scanned PDFs
-
-```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/ask -ContentType "application/json" -Body '{"question":"What is the ID card replacement fee?"}'
+# Compute final scorecard after filling yes/no grades
+.\.venv\Scripts\python.exe scripts\score_eval.py `
+  --raw C:\Users\dheer\Documents\university_eval\run1\raw_results.json `
+  --grading C:\Users\dheer\Documents\university_eval\run1\manual_grading.csv `
+  --edges C:\Users\dheer\Documents\university_eval\run1\graph_edge_sample.csv `
+  --output C:\Users\dheer\Documents\university_eval\run1\final_scorecard.json
 ```
 
 ---
 
-## Milestone 3: Versioning, Authority Policy & Go-Live Transaction
-
-Uploaded PDFs stop at `PENDING_REVIEW` and remain invisible to students until an admin approves Go-Live.
-
-### 1. List pending versions and approve Go-Live (atomic transaction)
+## Neo4j + SQLite Offline Backup & Restore
 
 ```powershell
-# List pending versions
-Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8000/api/v1/admin/versions?status=PENDING_REVIEW" -Headers $headers
+# Create an offline dump (data\backups\backup_<timestamp>\neo4j.dump + app.db)
+.\scripts\backup_neo4j.ps1
 
-# Approve version v2 and atomically mark v1 as SUPERSEDED
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/admin/versions/<NEW_VERSION_ID>/approve" -Headers $headers -ContentType "application/json" -Body '{"supersedes_version_id":"<OLD_VERSION_ID>","acknowledge_low_confidence":false}'
+# Restore from a backup folder and verify all Neo4j indexes
+.\scripts\restore_neo4j.ps1 -BackupDir data\backups\backup_<timestamp>
 ```
 
-### 2. Retire a withdrawn document & configure authority policies
+---
 
-```powershell
-# Withdraw/retire an outdated document immediately
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/admin/versions/<VERSION_ID>/retire" -Headers $headers -ContentType "application/json" -Body '{"reason":"Replaced by 2026 Senate circular"}'
+## Project Documentation
 
-# View and update category authority ranks
-Invoke-RestMethod -Method Get -Uri http://127.0.0.1:8000/api/v1/admin/authority-policies -Headers $headers
-Invoke-RestMethod -Method Put -Uri http://127.0.0.1:8000/api/v1/admin/authority-policies/notice -Headers $headers -ContentType "application/json" -Body '{"rank":55,"description":"Campus notices"}'
-```
+- [Project Plan & Requirements](docs/PROJECT_PLAN.md)
+- [System Architecture & Neo4j Schema](docs/ARCHITECTURE.md)
+- [Evaluation Guide (Baseline vs. Graph)](docs/EVALUATION_GUIDE.md)
+- [Known Limitations](docs/KNOWN_LIMITATIONS.md)
+- [Live Demo Script](docs/DEMO_SCRIPT.md)
+- [Viva Question & Answer Guide](docs/VIVA_GUIDE.md)
 
 ---
 
 ## Common Windows PowerShell Errors & Fixes
 
 - **`Activate.ps1 cannot be loaded because running scripts is disabled`**:
-  You do not have to change system policy; just call the venv Python directly: `.\.venv\Scripts\python.exe -m pytest`. (Same for `npm.cmd` instead of `npm`.)
-- **`NEO4J_PASSWORD` error on `docker compose up -d`**:
-  Ensure `.env` exists in the repo root and `NEO4J_PASSWORD` is set inside it.
+  Call the venv Python directly (`.\.venv\Scripts\python.exe ...`) and `npm.cmd` instead of `npm`.
+- **`Neo4j authentication failed (Unauthorized)` after changing `.env`**:
+  Neo4j stores its initial password in the `csp_neo4j_data` volume. If `.env` changed after first creation and you have no important Neo4j data, run `docker compose down -v; docker compose up -d --wait; .\.venv\Scripts\python.exe scripts\init_neo4j.py`.
 - **`/health/ready` returns `503 Service Unavailable`**:
-  Check `docker compose ps` (is `csp-neo4j` healthy?), confirm Ollama is running (`ollama list`), and verify both `qwen2.5:3b` and `nomic-embed-text` appear in `ollama list`.
+  Ensure Docker Desktop is open (`docker compose ps` shows `csp-neo4j` healthy), Ollama is running (`ollama list`), and both `qwen2.5:3b` and `nomic-embed-text` are pulled.
+- **Large PDF graph extraction takes a long time on CPU**:
+  `qwen2.5:3b` runs on CPU (`~48 s/chunk` measured on `i7-1355U`). Per-chunk checkpoints let you `POST /api/v1/admin/jobs/{job_id}/resume` without losing work, or set `GRAPH_EXTRACTION_ENABLED=false` in `.env` for non-rule handbooks.

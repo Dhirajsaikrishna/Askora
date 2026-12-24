@@ -21,6 +21,7 @@ def _m3_settings(tmp_path: Path) -> Settings:
         job_artifacts_dir=str(tmp_path / "jobs"),
         neo4j_password="test-only-local-password",
         ollama_embed_dimensions=768,
+        graph_extraction_enabled=False,
     )
 
 
@@ -351,3 +352,61 @@ def test_question_year_extracted_and_passed_to_retrieval(tmp_path: Path) -> None
     assert res.status_code == 200
     assert res.json()["abstained"] is True
     assert mock_search.await_args.kwargs["academic_year"] == "2023-24"
+
+
+def test_explicit_null_supersedes_overrides_stale_replaces_version_id(tmp_path: Path) -> None:
+    """Explicitly sending supersedes_version_id=null ignores any prior replaces_version_id."""
+    settings = _m3_settings(tmp_path)
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+    headers = _auth_headers(client, settings)
+
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Updated regulations v2 with sufficient content.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    with (
+        patch("app.services.ingestion_worker.embed_texts", new=AsyncMock(return_value=[[0.01] * 768])),
+        patch("app.services.ingestion_worker.store_document_version", new=AsyncMock(return_value=(False, 1))),
+    ):
+        up = client.post(
+            "/api/v1/admin/documents/upload",
+            headers=headers,
+            data={"title": "Academic Regulations", "version_label": "v2", "replaces_version_id": "old:v1"},
+            files={"file": ("regs_v2.pdf", pdf_bytes, "application/pdf")},
+        )
+    version_id = up.json()["version_id"]
+
+    active_record = DocumentVersionRecord(
+        doc_id=up.json()["doc_id"],
+        document_name="Academic Regulations",
+        version_id=version_id,
+        version_label="v2",
+        category="general",
+        status="ACTIVE",
+        effective_date="2025-08-01",
+        academic_year="ALL",
+        applicable_programs=["ALL"],
+        page_count=1,
+        chunk_count=1,
+        needs_review=False,
+        uploaded_by="admin_m3",
+        uploaded_at="2025-08-01T00:00:00Z",
+        approved_by="admin_m3",
+        approved_at="2025-08-01T00:05:00Z",
+    )
+
+    with patch(
+        "app.api.admin_governance.approve_version_go_live",
+        new=AsyncMock(return_value=active_record),
+    ) as mock_approve:
+        res = client.post(
+            f"/api/v1/admin/versions/{version_id}/approve",
+            headers=headers,
+            json={"supersedes_version_id": None, "acknowledge_low_confidence": False},
+        )
+
+    assert res.status_code == 200
+    assert mock_approve.await_args.kwargs["supersedes_version_id"] is None

@@ -8,6 +8,7 @@ import time
 from pydantic import BaseModel, Field
 
 from app.core.config import Settings
+from app.db.neo4j_graph import expand_active_graph_context
 from app.db.neo4j_repo import RetrievedChunk, hybrid_search_active_chunks
 from app.services.authority import get_category_rank_map
 from app.services.ollama_client import chat_completion, embed_texts
@@ -22,6 +23,52 @@ _LEADING_LIST_NUM_RE = re.compile(r"(?m)^\s*\d+\.\s+")
 _NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?%?")
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]{3,}")
 _ACADEMIC_YEAR_IN_Q_RE = re.compile(r"\b(20\d{2}-\d{2,4})\b")
+
+# Specific multi-rule / exception / penalty cues that trigger 1-2 hop graph traversal.
+# Deliberately excludes generic words like "if", "and also", or "late" so plain single-fact
+# questions skip graph traversal cleanly.
+_GRAPH_TRIGGER_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "exception_or_condonation",
+        re.compile(
+            r"\b(?:exception|exceptions|condonation|unless|exempt|exemption|waiver|provided\s+that)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "eligibility_or_detention",
+        re.compile(
+            r"\b(?:eligible|eligibility|ineligible|detained|detention|prerequisite|prerequisites|barred)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "supplementary_or_reexam",
+        re.compile(
+            r"\b(?:supplementary|reappear|backlog|re-?exam|revaluation)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "medical_grounds",
+        re.compile(r"\b(?:medical|hospitalization|illness)\b", re.IGNORECASE),
+    ),
+    (
+        "penalty_or_after_deadline",
+        re.compile(
+            r"(?:\b(?:penalty|overdue|surcharge)\b|\bafter\s+(?:the\s+)?deadline\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def should_use_graph_traversal(question: str) -> tuple[bool, str | None]:
+    """Return (use_graph, trigger_name) using specific multi-rule/exception cues."""
+    for trigger_name, pattern in _GRAPH_TRIGGER_RULES:
+        if pattern.search(question):
+            return True, trigger_name
+    return False, None
 _COMMON_WORDS = frozenset(
     {
         "the",
@@ -94,6 +141,17 @@ class ConflictSource(BaseModel):
     snippet: str
 
 
+class RetrievedSourceRef(BaseModel):
+    """Lightweight provenance metadata of retrieved chunks for evaluation & transparency."""
+
+    doc_id: str
+    document_name: str
+    version_label: str
+    page_number: int
+    chunk_id: str
+    from_graph: bool = False
+
+
 class AskResponse(BaseModel):
     """Structured answer returned to students."""
 
@@ -103,6 +161,11 @@ class AskResponse(BaseModel):
     conflict_detected: bool = False
     conflict_details: list[ConflictSource] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
+    graph_traversal_used: bool = False
+    graph_trigger_reason: str | None = None
+    graph_extra_chunks_added: int = 0
+    graph_facts_used: list[str] = Field(default_factory=list)
+    retrieved_sources: list[RetrievedSourceRef] = Field(default_factory=list)
     latency_ms: float
 
 
@@ -133,7 +196,9 @@ def _resolve_authority_and_conflicts(
         return chunks, []
 
     relevant = [
-        c for c in chunks if c.vector_score >= _MIN_VECTOR_ONLY_SCORE or c.keyword_score > 0.0
+        c
+        for c in chunks
+        if c.vector_score >= _MIN_VECTOR_ONLY_SCORE or c.keyword_score > 0.0 or c.from_graph
     ]
     if len(relevant) <= 1:
         return chunks, []
@@ -224,6 +289,7 @@ def _build_evidence_prompt(
     chunks: list[RetrievedChunk],
     rank_map: dict[str, int],
     conflict_detected: bool,
+    graph_facts: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """Format retrieved chunks inside explicit XML-style untrusted evidence fences."""
     blocks: list[str] = []
@@ -243,9 +309,16 @@ def _build_evidence_prompt(
         if conflict_detected
         else ""
     )
+    graph_note = ""
+    if graph_facts:
+        joined_links = "\n".join(f"- {fact}" for fact in graph_facts)
+        graph_note = (
+            "\nVerified policy relationships connecting the <evidence> sources:\n"
+            f"<graph_links>\n{joined_links}\n</graph_links>\n"
+        )
     user_content = (
         "Answer the student question using ONLY the <evidence> blocks below."
-        f"{conflict_note}\n\n"
+        f"{conflict_note}{graph_note}\n\n"
         + "\n\n".join(blocks)
         + f"\n\nStudent Question: {question}"
     )
@@ -314,8 +387,9 @@ async def answer_student_question(
     academic_year: str | None = None,
     program: str | None = None,
     as_of_date: str | None = None,
+    use_graph: bool = True,
 ) -> AskResponse:
-    """Embed question, filter to active valid sources, check authority/conflicts, and verify."""
+    """Embed question, filter to active valid sources, optionally traverse graph, and verify."""
     started = time.perf_counter()
     clean_question = " ".join(question.split())
 
@@ -327,6 +401,19 @@ async def answer_student_question(
 
     clean_program = program.strip() if program and program.strip() else None
     cutoff_date = as_of_date or date.today().isoformat()
+
+    triggered, trigger_reason = should_use_graph_traversal(clean_question)
+    graph_traversal_used = bool(use_graph and triggered)
+    logger.info(
+        "Graph traversal decision",
+        extra={
+            "context": {
+                "use_graph_enabled": use_graph,
+                "graph_traversal_used": graph_traversal_used,
+                "trigger_reason": trigger_reason if graph_traversal_used else "skipped_single_fact_or_disabled",
+            }
+        },
+    )
 
     embeddings = await embed_texts([clean_question], settings)
     query_embedding = embeddings[0]
@@ -350,6 +437,8 @@ async def answer_student_question(
             abstained=True,
             abstention_reason="NO_ACTIVE_CHUNKS",
             citations=[],
+            graph_traversal_used=graph_traversal_used,
+            graph_trigger_reason=trigger_reason if graph_traversal_used else None,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
         )
 
@@ -364,17 +453,74 @@ async def answer_student_question(
             abstained=True,
             abstention_reason="LOW_RELEVANCE_EVIDENCE",
             citations=[],
+            graph_traversal_used=graph_traversal_used,
+            graph_trigger_reason=trigger_reason if graph_traversal_used else None,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
         )
 
+    combined_chunks = list(raw_chunks)
+    graph_facts: list[str] = []
+    graph_extra_chunks_added = 0
+
+    if graph_traversal_used:
+        expansion = await expand_active_graph_context(
+            settings=settings,
+            seed_chunk_ids=[c.chunk_id for c in raw_chunks],
+            as_of_date=cutoff_date,
+            academic_year=inferred_year,
+            program=clean_program,
+            max_hops=settings.graph_max_hops,
+            max_extra_chunks=settings.graph_max_extra_chunks,
+        )
+        seen_ids = {c.chunk_id for c in combined_chunks}
+        for extra in expansion.extra_chunks:
+            if extra.chunk_id in seen_ids:
+                continue
+            seen_ids.add(extra.chunk_id)
+            graph_extra_chunks_added += 1
+            combined_chunks.append(
+                RetrievedChunk(
+                    chunk_id=extra.chunk_id,
+                    doc_id=extra.doc_id,
+                    document_name=extra.document_name,
+                    version_id=extra.version_id,
+                    version_label=extra.version_label,
+                    page_number=extra.page_number,
+                    chunk_index=extra.chunk_index,
+                    text=extra.text,
+                    vector_score=0.0,
+                    keyword_score=0.0,
+                    rrf_score=0.005,
+                    category=extra.category,
+                    effective_date=extra.effective_date,
+                    academic_year=extra.academic_year,
+                    applicable_programs=extra.applicable_programs,
+                    from_graph=True,
+                )
+            )
+        graph_facts = list(expansion.graph_facts)
+
     rank_map = get_category_rank_map(settings.sqlite_db_path)
-    chunks, conflicts = _resolve_authority_and_conflicts(raw_chunks, rank_map)
+    chunks, conflicts = _resolve_authority_and_conflicts(combined_chunks, rank_map)
+
+    retrieved_sources = [
+        RetrievedSourceRef(
+            doc_id=c.doc_id,
+            document_name=c.document_name,
+            version_label=c.version_label,
+            page_number=c.page_number,
+            chunk_id=c.chunk_id,
+            from_graph=c.from_graph,
+        )
+        for c in chunks
+    ]
 
     messages = _build_evidence_prompt(
         clean_question,
         chunks,
         rank_map,
         conflict_detected=bool(conflicts),
+        graph_facts=graph_facts,
     )
     raw_answer = await chat_completion(messages, settings)
 
@@ -384,6 +530,11 @@ async def answer_student_question(
             abstained=True,
             abstention_reason="INSUFFICIENT_EVIDENCE",
             citations=[],
+            graph_traversal_used=graph_traversal_used,
+            graph_trigger_reason=trigger_reason if graph_traversal_used else None,
+            graph_extra_chunks_added=graph_extra_chunks_added,
+            graph_facts_used=graph_facts,
+            retrieved_sources=retrieved_sources,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
         )
 
@@ -414,6 +565,11 @@ async def answer_student_question(
             abstained=True,
             abstention_reason="UNVERIFIED_CITATIONS",
             citations=[],
+            graph_traversal_used=graph_traversal_used,
+            graph_trigger_reason=trigger_reason if graph_traversal_used else None,
+            graph_extra_chunks_added=graph_extra_chunks_added,
+            graph_facts_used=graph_facts,
+            retrieved_sources=retrieved_sources,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
         )
 
@@ -429,6 +585,11 @@ async def answer_student_question(
             abstained=True,
             abstention_reason="UNGROUNDED_NUMBERS",
             citations=[],
+            graph_traversal_used=graph_traversal_used,
+            graph_trigger_reason=trigger_reason if graph_traversal_used else None,
+            graph_extra_chunks_added=graph_extra_chunks_added,
+            graph_facts_used=graph_facts,
+            retrieved_sources=retrieved_sources,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
         )
 
@@ -466,6 +627,8 @@ async def answer_student_question(
                 "abstained": False,
                 "conflict_detected": bool(conflicts),
                 "citation_count": len(citations),
+                "graph_traversal_used": graph_traversal_used,
+                "graph_extra_chunks_added": graph_extra_chunks_added,
                 "latency_ms": latency_ms,
             }
         },
@@ -478,5 +641,10 @@ async def answer_student_question(
         conflict_detected=bool(conflicts),
         conflict_details=conflicts,
         citations=citations,
+        graph_traversal_used=graph_traversal_used,
+        graph_trigger_reason=trigger_reason if graph_traversal_used else None,
+        graph_extra_chunks_added=graph_extra_chunks_added,
+        graph_facts_used=graph_facts,
+        retrieved_sources=retrieved_sources,
         latency_ms=latency_ms,
     )

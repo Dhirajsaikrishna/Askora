@@ -5,7 +5,7 @@ concatenated into Cypher strings.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import logging
 import re
@@ -15,7 +15,9 @@ from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.db.neo4j_graph import write_version_graph_in_session
 from app.db.neo4j_schema import ensure_neo4j_schema
+from app.services.graph_extract import DocumentGraphPayload
 from app.services.health import retry_with_backoff
 
 logger = logging.getLogger(__name__)
@@ -98,6 +100,7 @@ class RetrievedChunk:
     effective_date: str = ""
     academic_year: str = "ALL"
     applicable_programs: tuple[str, ...] = ("ALL",)
+    from_graph: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,12 +121,45 @@ class DocumentVersionRecord:
     needs_review: bool
     uploaded_by: str
     uploaded_at: str
+    graph_entities_count: int = 0
+    graph_relations_count: int = 0
+    graph_warnings: int = 0
+    graph_warning_messages: list[str] = field(default_factory=list)
     approved_by: str | None = None
     approved_at: str | None = None
     superseded_by: str | None = None
     retired_by: str | None = None
     retired_at: str | None = None
     retirement_reason: str | None = None
+
+
+def _row_to_version_record(row: dict, *, status_override: str | None = None, approved_by_override: str | None = None, approved_at_override: str | None = None) -> DocumentVersionRecord:
+    return DocumentVersionRecord(
+        doc_id=str(row["doc_id"]),
+        document_name=str(row["document_name"]),
+        version_id=str(row["version_id"]),
+        version_label=str(row["version_label"]),
+        category=str(row["category"]),
+        status=status_override or str(row["status"]),
+        effective_date=str(row["effective_date"]),
+        academic_year=str(row["academic_year"]),
+        applicable_programs=list(row["applicable_programs"]),
+        page_count=int(row["page_count"]),
+        chunk_count=int(row["chunk_count"]),
+        needs_review=bool(row["needs_review"]),
+        uploaded_by=str(row["uploaded_by"]),
+        uploaded_at=str(row["uploaded_at"]),
+        graph_entities_count=int(row.get("graph_entities_count") or 0),
+        graph_relations_count=int(row.get("graph_relations_count") or 0),
+        graph_warnings=int(row.get("graph_warnings") or 0),
+        graph_warning_messages=[str(w) for w in (row.get("graph_warning_messages") or [])],
+        approved_by=approved_by_override if approved_by_override is not None else row.get("approved_by"),
+        approved_at=approved_at_override if approved_at_override is not None else row.get("approved_at"),
+        superseded_by=row.get("superseded_by"),
+        retired_by=row.get("retired_by"),
+        retired_at=row.get("retired_at"),
+        retirement_reason=row.get("retirement_reason"),
+    )
 
 
 def build_safe_lucene_query(user_question: str) -> str:
@@ -173,6 +209,7 @@ async def store_document_version(
     applicable_programs: list[str] | None = None,
     needs_review: bool = False,
     initial_status: str = "PENDING_REVIEW",
+    graph_payload: DocumentGraphPayload | None = None,
 ) -> tuple[bool, int]:
     """Persist SourceDocument, DocumentVersion, and TextChunk nodes idempotently via MERGE.
 
@@ -229,7 +266,11 @@ async def store_document_version(
                     v.stored_filename = $stored_filename,
                     v.page_count = $page_count,
                     v.uploaded_by = $uploaded_by,
-                    v.uploaded_at = $uploaded_at
+                    v.uploaded_at = $uploaded_at,
+                    v.graph_entities_count = $graph_entities_count,
+                    v.graph_relations_count = $graph_relations_count,
+                    v.graph_warnings = $graph_warnings,
+                    v.graph_warning_messages = $graph_warning_messages
                 ON MATCH SET
                     v.status = coalesce(v.status, $initial_status),
                     v.category = $category,
@@ -238,7 +279,11 @@ async def store_document_version(
                     v.applicable_programs = $applicable_programs,
                     v.validation_passed = true,
                     v.needs_review = $needs_review,
-                    v.page_count = $page_count
+                    v.page_count = $page_count,
+                    v.graph_entities_count = $graph_entities_count,
+                    v.graph_relations_count = $graph_relations_count,
+                    v.graph_warnings = $graph_warnings,
+                    v.graph_warning_messages = $graph_warning_messages
 
                 MERGE (d)-[:HAS_VERSION]->(v)
 
@@ -278,7 +323,17 @@ async def store_document_version(
                 uploaded_by=uploaded_by,
                 chunks=chunk_dicts,
                 keep_chunk_ids=keep_chunk_ids,
+                graph_entities_count=len(graph_payload.entities) if graph_payload else 0,
+                graph_relations_count=len(graph_payload.relations) if graph_payload else 0,
+                graph_warnings=len(graph_payload.warnings) if graph_payload else 0,
+                graph_warning_messages=list(graph_payload.warnings[:20]) if graph_payload else [],
             )
+            if graph_payload is not None:
+                await write_version_graph_in_session(
+                    session,
+                    version_id=version_id,
+                    graph_payload=graph_payload,
+                )
             return already_existed, len(chunk_dicts)
 
     try:
@@ -348,7 +403,11 @@ async def approve_version_go_live(
                            coalesce(v.validation_passed, false) AS validation_passed,
                            coalesce(v.needs_review, false) AS needs_review,
                            coalesce(v.uploaded_by, '') AS uploaded_by,
-                           coalesce(v.uploaded_at, '') AS uploaded_at
+                           coalesce(v.uploaded_at, '') AS uploaded_at,
+                           coalesce(v.graph_entities_count, 0) AS graph_entities_count,
+                           coalesce(v.graph_relations_count, 0) AS graph_relations_count,
+                           coalesce(v.graph_warnings, 0) AS graph_warnings,
+                           coalesce(v.graph_warning_messages, []) AS graph_warning_messages
                     """,
                     version_id=version_id,
                 )
@@ -443,23 +502,11 @@ async def approve_version_go_live(
                 )
                 await tx.commit()
 
-                return DocumentVersionRecord(
-                    doc_id=str(row["doc_id"]),
-                    document_name=str(row["document_name"]),
-                    version_id=str(row["version_id"]),
-                    version_label=str(row["version_label"]),
-                    category=str(row["category"]),
-                    status="ACTIVE",
-                    effective_date=str(row["effective_date"]),
-                    academic_year=str(row["academic_year"]),
-                    applicable_programs=list(row["applicable_programs"]),
-                    page_count=int(row["page_count"]),
-                    chunk_count=int(row["chunk_count"]),
-                    needs_review=bool(row["needs_review"]),
-                    uploaded_by=str(row["uploaded_by"]),
-                    uploaded_at=str(row["uploaded_at"]),
-                    approved_by=admin_username,
-                    approved_at=now_iso,
+                return _row_to_version_record(
+                    dict(row),
+                    status_override="ACTIVE",
+                    approved_by_override=admin_username,
+                    approved_at_override=now_iso,
                 )
 
     try:
@@ -515,6 +562,10 @@ async def retire_document_version(
                        coalesce(v.needs_review, false) AS needs_review,
                        coalesce(v.uploaded_by, '') AS uploaded_by,
                        coalesce(v.uploaded_at, '') AS uploaded_at,
+                       coalesce(v.graph_entities_count, 0) AS graph_entities_count,
+                       coalesce(v.graph_relations_count, 0) AS graph_relations_count,
+                       coalesce(v.graph_warnings, 0) AS graph_warnings,
+                       coalesce(v.graph_warning_messages, []) AS graph_warning_messages,
                        v.approved_by AS approved_by,
                        v.approved_at AS approved_at,
                        v.superseded_by AS superseded_by,
@@ -530,28 +581,7 @@ async def retire_document_version(
             row = await res.single()
             if row is None:
                 raise AppError(404, "VERSION_NOT_FOUND", "Document version not found.")
-            return DocumentVersionRecord(
-                doc_id=str(row["doc_id"]),
-                document_name=str(row["document_name"]),
-                version_id=str(row["version_id"]),
-                version_label=str(row["version_label"]),
-                category=str(row["category"]),
-                status=str(row["status"]),
-                effective_date=str(row["effective_date"]),
-                academic_year=str(row["academic_year"]),
-                applicable_programs=list(row["applicable_programs"]),
-                page_count=int(row["page_count"]),
-                chunk_count=int(row["chunk_count"]),
-                needs_review=bool(row["needs_review"]),
-                uploaded_by=str(row["uploaded_by"]),
-                uploaded_at=str(row["uploaded_at"]),
-                approved_by=row["approved_by"],
-                approved_at=row["approved_at"],
-                superseded_by=row["superseded_by"],
-                retired_by=row["retired_by"],
-                retired_at=row["retired_at"],
-                retirement_reason=row["retirement_reason"],
-            )
+            return _row_to_version_record(dict(row))
 
     try:
         return await retry_with_backoff(
@@ -608,6 +638,10 @@ async def update_version_metadata_in_neo4j(
                        coalesce(v.needs_review, false) AS needs_review,
                        coalesce(v.uploaded_by, '') AS uploaded_by,
                        coalesce(v.uploaded_at, '') AS uploaded_at,
+                       coalesce(v.graph_entities_count, 0) AS graph_entities_count,
+                       coalesce(v.graph_relations_count, 0) AS graph_relations_count,
+                       coalesce(v.graph_warnings, 0) AS graph_warnings,
+                       coalesce(v.graph_warning_messages, []) AS graph_warning_messages,
                        v.approved_by AS approved_by,
                        v.approved_at AS approved_at,
                        v.superseded_by AS superseded_by,
@@ -624,28 +658,7 @@ async def update_version_metadata_in_neo4j(
             row = await res.single()
             if row is None:
                 raise AppError(404, "VERSION_NOT_FOUND", "Document version not found.")
-            return DocumentVersionRecord(
-                doc_id=str(row["doc_id"]),
-                document_name=str(row["document_name"]),
-                version_id=str(row["version_id"]),
-                version_label=str(row["version_label"]),
-                category=str(row["category"]),
-                status=str(row["status"]),
-                effective_date=str(row["effective_date"]),
-                academic_year=str(row["academic_year"]),
-                applicable_programs=list(row["applicable_programs"]),
-                page_count=int(row["page_count"]),
-                chunk_count=int(row["chunk_count"]),
-                needs_review=bool(row["needs_review"]),
-                uploaded_by=str(row["uploaded_by"]),
-                uploaded_at=str(row["uploaded_at"]),
-                approved_by=row["approved_by"],
-                approved_at=row["approved_at"],
-                superseded_by=row["superseded_by"],
-                retired_by=row["retired_by"],
-                retired_at=row["retired_at"],
-                retirement_reason=row["retirement_reason"],
-            )
+            return _row_to_version_record(dict(row))
 
     try:
         return await retry_with_backoff(
@@ -705,13 +718,17 @@ async def list_document_versions(
                        coalesce(v.needs_review, false) AS needs_review,
                        coalesce(v.uploaded_by, '') AS uploaded_by,
                        coalesce(v.uploaded_at, '') AS uploaded_at,
+                       coalesce(v.graph_entities_count, 0) AS graph_entities_count,
+                       coalesce(v.graph_relations_count, 0) AS graph_relations_count,
+                       coalesce(v.graph_warnings, 0) AS graph_warnings,
+                       coalesce(v.graph_warning_messages, []) AS graph_warning_messages,
                        v.approved_by AS approved_by,
                        v.approved_at AS approved_at,
                        v.superseded_by AS superseded_by,
                        v.retired_by AS retired_by,
                        v.retired_at AS retired_at,
                        v.retirement_reason AS retirement_reason
-                ORDER BY v.uploaded_at DESC
+                ORDER BY uploaded_at DESC
                 SKIP $offset
                 LIMIT $limit
                 """,
@@ -719,31 +736,7 @@ async def list_document_versions(
                 offset=offset,
                 limit=limit,
             )
-            items = [
-                DocumentVersionRecord(
-                    doc_id=str(r["doc_id"]),
-                    document_name=str(r["document_name"]),
-                    version_id=str(r["version_id"]),
-                    version_label=str(r["version_label"]),
-                    category=str(r["category"]),
-                    status=str(r["status"]),
-                    effective_date=str(r["effective_date"]),
-                    academic_year=str(r["academic_year"]),
-                    applicable_programs=list(r["applicable_programs"]),
-                    page_count=int(r["page_count"]),
-                    chunk_count=int(r["chunk_count"]),
-                    needs_review=bool(r["needs_review"]),
-                    uploaded_by=str(r["uploaded_by"]),
-                    uploaded_at=str(r["uploaded_at"]),
-                    approved_by=r["approved_by"],
-                    approved_at=r["approved_at"],
-                    superseded_by=r["superseded_by"],
-                    retired_by=r["retired_by"],
-                    retired_at=r["retired_at"],
-                    retirement_reason=r["retirement_reason"],
-                )
-                async for r in rows_res
-            ]
+            items = [_row_to_version_record(dict(r)) async for r in rows_res]
             return total, items
 
     try:
@@ -756,6 +749,69 @@ async def list_document_versions(
         raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database authentication failed.") from exc
     except (ServiceUnavailable, Neo4jError, OSError, TimeoutError) as exc:
         logger.warning("Neo4j unavailable during version listing: %s", type(exc).__name__)
+        raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database is currently unavailable.") from exc
+    finally:
+        await driver.close()
+
+
+async def get_document_version(
+    *,
+    settings: Settings,
+    version_id: str,
+) -> DocumentVersionRecord:
+    """Return full governance and graph extraction metrics for one DocumentVersion."""
+    driver = _open_driver(settings)
+
+    async def _get() -> DocumentVersionRecord:
+        async with driver.session(database=settings.neo4j_database) as session:
+            res = await session.run(
+                """
+                MATCH (d:SourceDocument)-[:HAS_VERSION]->(v:DocumentVersion {version_id: $version_id})
+                OPTIONAL MATCH (v)-[:CONTAINS]->(c:TextChunk)
+                RETURN d.doc_id AS doc_id,
+                       d.title AS document_name,
+                       v.version_id AS version_id,
+                       v.version_label AS version_label,
+                       coalesce(v.category, d.category, 'general') AS category,
+                       v.status AS status,
+                       coalesce(v.effective_date, '') AS effective_date,
+                       coalesce(v.academic_year, 'ALL') AS academic_year,
+                       coalesce(v.applicable_programs, ['ALL']) AS applicable_programs,
+                       coalesce(v.page_count, 0) AS page_count,
+                       count(c) AS chunk_count,
+                       coalesce(v.needs_review, false) AS needs_review,
+                       coalesce(v.uploaded_by, '') AS uploaded_by,
+                       coalesce(v.uploaded_at, '') AS uploaded_at,
+                       coalesce(v.graph_entities_count, 0) AS graph_entities_count,
+                       coalesce(v.graph_relations_count, 0) AS graph_relations_count,
+                       coalesce(v.graph_warnings, 0) AS graph_warnings,
+                       coalesce(v.graph_warning_messages, []) AS graph_warning_messages,
+                       v.approved_by AS approved_by,
+                       v.approved_at AS approved_at,
+                       v.superseded_by AS superseded_by,
+                       v.retired_by AS retired_by,
+                       v.retired_at AS retired_at,
+                       v.retirement_reason AS retirement_reason
+                """,
+                version_id=version_id,
+            )
+            row = await res.single()
+            if row is None:
+                raise AppError(404, "VERSION_NOT_FOUND", "Document version not found.")
+            return _row_to_version_record(dict(row))
+
+    try:
+        return await retry_with_backoff(
+            lambda: asyncio.wait_for(_get(), timeout=15.0),
+            max_retries=settings.neo4j_max_retries,
+            retryable_exceptions=(OSError, TimeoutError, ServiceUnavailable),
+        )
+    except AppError:
+        raise
+    except AuthError as exc:
+        raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database authentication failed.") from exc
+    except (ServiceUnavailable, Neo4jError, OSError, TimeoutError) as exc:
+        logger.warning("Neo4j unavailable fetching version detail: %s", type(exc).__name__)
         raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database is currently unavailable.") from exc
     finally:
         await driver.close()
@@ -788,7 +844,7 @@ async def hybrid_search_active_chunks(
                 WHERE v.status = 'ACTIVE'
                   AND (v.effective_date IS NULL OR v.effective_date = '' OR v.effective_date <= $as_of_date)
                   AND ($academic_year IS NULL OR v.academic_year IS NULL OR v.academic_year = 'ALL' OR v.academic_year = $academic_year)
-                  AND ($program IS NULL OR v.applicable_programs IS NULL OR 'ALL' IN v.applicable_programs OR $program IN v.applicable_programs)
+                  AND ($program IS NULL OR v.applicable_programs IS NULL OR ANY(p IN v.applicable_programs WHERE toLower(p) IN ['all', toLower($program)]))
                 RETURN c.chunk_id AS chunk_id,
                        c.text AS text,
                        c.page_number AS page_number,
@@ -823,7 +879,7 @@ async def hybrid_search_active_chunks(
                     WHERE v.status = 'ACTIVE'
                       AND (v.effective_date IS NULL OR v.effective_date = '' OR v.effective_date <= $as_of_date)
                       AND ($academic_year IS NULL OR v.academic_year IS NULL OR v.academic_year = 'ALL' OR v.academic_year = $academic_year)
-                      AND ($program IS NULL OR v.applicable_programs IS NULL OR 'ALL' IN v.applicable_programs OR $program IN v.applicable_programs)
+                      AND ($program IS NULL OR v.applicable_programs IS NULL OR ANY(p IN v.applicable_programs WHERE toLower(p) IN ['all', toLower($program)]))
                     RETURN c.chunk_id AS chunk_id,
                            c.text AS text,
                            c.page_number AS page_number,

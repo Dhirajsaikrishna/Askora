@@ -10,6 +10,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.pytest_tmp*
 .mypy_cache/
 .ruff_cache/
 
@@ -24,6 +25,8 @@ data/backups/
 
 # Local databases and logs
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 logs/
@@ -36,4 +39,5 @@ frontend/dist/
 # OS / IDE clutter
 .DS_Store
 Thumbs.db
+.vscode/
 data/real_pdfs/

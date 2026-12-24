@@ -1,10 +1,10 @@
 """Resumable background ingestion worker with per-step checkpoints.
 
 Pipeline steps saved to SQLite + JSON artifacts:
-  UPLOADED -> VALIDATED -> EXTRACTED -> CHUNKED -> EMBEDDED -> PENDING_REVIEW
+  UPLOADED -> VALIDATED -> EXTRACTED -> CHUNKED -> EMBEDDED -> GRAPHED -> PENDING_REVIEW
   (then admin Go-Live approval transaction moves it to ACTIVE).
 On failure at any step, status becomes `FAILED(<step>)` while preserving
-`last_completed_step` so a retry/resume continues without redoing earlier work.
+`last_completed_step` and per-chunk graph checkpoints so resume never repeats finished work.
 """
 
 from dataclasses import asdict
@@ -14,6 +14,10 @@ import logging
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.db.neo4j_repo import ChunkRecord, store_document_version
+from app.services.graph_extract import (
+    DocumentGraphPayload,
+    extract_and_validate_document_graph,
+)
 from app.services.jobs import (
     IngestionJobRecord,
     STEP_ORDER,
@@ -154,7 +158,68 @@ async def run_ingestion_job(job_id: str, settings: Settings) -> IngestionJobReco
         else:
             embeddings = embeddings_raw
 
-        # --- Step 5: PENDING_REVIEW (idempotent Neo4j MERGE; hidden until admin approves) ---
+        # --- Step 5: GRAPHED (structured entity/relation extraction with per-chunk checkpoints) ---
+        graphed_raw = load_step_artifact(artifacts_dir, job_id, "graphed")
+        if _step_rank(job.last_completed_step) < _step_rank("GRAPHED") or graphed_raw is None:
+            current_step = "GRAPHED"
+            chunk_cache: dict[str, dict] = (
+                load_step_artifact(artifacts_dir, job_id, "graphed_chunks") or {}
+            )
+            update_job_stage(
+                db_path,
+                job_id,
+                status=job.status,
+                last_completed_step=job.last_completed_step,
+                graph_chunks_done=len(chunk_cache),
+                graph_chunks_total=len(prepared_chunks),
+            )
+
+            def _on_chunk_progress(
+                chunk_id: str,
+                entry: dict | None,
+                done_count: int,
+                total_count: int,
+                skipped_count: int,
+            ) -> None:
+                if entry is not None:
+                    chunk_cache[chunk_id] = entry
+                    save_step_artifact(artifacts_dir, job_id, "graphed_chunks", chunk_cache)
+                update_job_stage(
+                    db_path,
+                    job_id,
+                    status=job.status,
+                    last_completed_step=job.last_completed_step,
+                    graph_chunks_done=done_count,
+                    graph_chunks_total=total_count,
+                    graph_chunks_skipped=skipped_count,
+                )
+
+            graph_payload = await extract_and_validate_document_graph(
+                chunks=[(c.chunk_id, c.page_number, c.text) for c in prepared_chunks],
+                doc_id=job.doc_id,
+                version_id=job.version_id,
+                settings=settings,
+                existing_chunk_results=chunk_cache,
+                on_chunk_done=_on_chunk_progress,
+            )
+            save_step_artifact(artifacts_dir, job_id, "graphed", graph_payload.to_dict())
+            job = update_job_stage(
+                db_path,
+                job_id,
+                status="GRAPHED",
+                last_completed_step="GRAPHED",
+                graph_entities_count=len(graph_payload.entities),
+                graph_relations_count=len(graph_payload.relations),
+                graph_warnings=len(graph_payload.warnings),
+                graph_warning_messages=graph_payload.warnings[:20],
+                graph_chunks_done=graph_payload.chunks_total,
+                graph_chunks_total=graph_payload.chunks_total,
+                graph_chunks_skipped=graph_payload.chunks_skipped,
+            )
+        else:
+            graph_payload = DocumentGraphPayload.from_dict(graphed_raw)
+
+        # --- Step 6: PENDING_REVIEW (idempotent Neo4j MERGE; hidden until admin approves) ---
         current_step = "PENDING_REVIEW"
         chunk_records = [
             ChunkRecord(
@@ -186,6 +251,7 @@ async def run_ingestion_job(job_id: str, settings: Settings) -> IngestionJobReco
             applicable_programs=job.applicable_programs,
             needs_review=job.needs_review,
             initial_status="PENDING_REVIEW",
+            graph_payload=graph_payload,
         )
 
         job = update_job_stage(

@@ -50,6 +50,9 @@ class IngestionJobRecord(BaseModel):
     graph_relations_count: int = 0
     graph_warnings: int = 0
     graph_warning_messages: list[str] = []
+    graph_chunks_done: int = 0
+    graph_chunks_total: int = 0
+    graph_chunks_skipped: int = 0
     effective_date: str | None = None
     academic_year: str = "ALL"
     applicable_programs: list[str] = ["ALL"]
@@ -91,6 +94,9 @@ def _row_to_job(row: Any) -> IngestionJobRecord:
         graph_relations_count=int(row["graph_relations_count"]),
         graph_warnings=int(row["graph_warnings"]),
         graph_warning_messages=[str(x) for x in json.loads(row["graph_warnings_json"] or "[]")],
+        graph_chunks_done=int(row["graph_chunks_done"]),
+        graph_chunks_total=int(row["graph_chunks_total"]),
+        graph_chunks_skipped=int(row["graph_chunks_skipped"]),
         effective_date=row["effective_date"],
         academic_year=str(row["academic_year"] or "ALL"),
         applicable_programs=[str(x) for x in json.loads(row["applicable_programs_json"] or '["ALL"]')],
@@ -252,6 +258,9 @@ def update_job_stage(
     graph_relations_count: int | None = None,
     graph_warnings: int | None = None,
     graph_warning_messages: list[str] | None = None,
+    graph_chunks_done: int | None = None,
+    graph_chunks_total: int | None = None,
+    graph_chunks_skipped: int | None = None,
 ) -> IngestionJobRecord:
     """Advance an ingestion job to a completed pipeline stage."""
     now_iso = _utc_now_iso()
@@ -279,6 +288,9 @@ def update_job_stage(
                 graph_relations_count = COALESCE(?, graph_relations_count),
                 graph_warnings = COALESCE(?, graph_warnings),
                 graph_warnings_json = COALESCE(?, graph_warnings_json),
+                graph_chunks_done = COALESCE(?, graph_chunks_done),
+                graph_chunks_total = COALESCE(?, graph_chunks_total),
+                graph_chunks_skipped = COALESCE(?, graph_chunks_skipped),
                 updated_at = ?
             WHERE job_id = ?
             """,
@@ -294,6 +306,9 @@ def update_job_stage(
                 graph_relations_count,
                 graph_warnings,
                 json.dumps(graph_warning_messages) if graph_warning_messages is not None else None,
+                graph_chunks_done,
+                graph_chunks_total,
+                graph_chunks_skipped,
                 now_iso,
                 job_id,
             ),

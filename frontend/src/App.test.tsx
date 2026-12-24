@@ -1,0 +1,522 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+
+function mockJsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function getRequestUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
+describe("University FAQ Frontend (Student & Admin)", () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("shows service unavailable alert when Neo4j or Ollama is down", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      mockJsonResponse(
+        {
+          status: "unavailable",
+          services: {
+            neo4j: { status: "unavailable", latency_ms: null, detail: "Down", models_present: null },
+            ollama: { status: "ok", latency_ms: 12.4, detail: "OK", models_present: {} },
+          },
+        },
+        503
+      )
+    );
+
+    render(<App />);
+    expect(await screen.findByText(/Service unavailable:/i)).toBeInTheDocument();
+    expect(screen.getByText(/Services: Check Neo4j \/ Ollama/i)).toBeInTheDocument();
+  });
+
+  it("handles student question, citations linking to PDF page, conflicts, and follow-up", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = getRequestUrl(input);
+      if (url.endsWith("/health/ready")) {
+        return mockJsonResponse({
+          status: "ready",
+          services: {
+            neo4j: { status: "ok", latency_ms: 8.1, detail: "OK", models_present: null },
+            ollama: { status: "ok", latency_ms: 15.2, detail: "OK", models_present: {} },
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/ask")) {
+        return mockJsonResponse({
+          answer: "Attendance must be 75% [SOURCE 1]. Condonation fee is Rs. 500 or Rs. 750 [SOURCE 2].",
+          abstained: false,
+          abstention_reason: null,
+          conflict_detected: true,
+          conflict_details: [
+            {
+              doc_id: "doc1",
+              document_name: "Circular A",
+              version_label: "v1",
+              category: "circular",
+              authority_rank: 70,
+              effective_date: "2025-07-01",
+              page_number: 1,
+              snippet: "Condonation fee is Rs. 500.",
+            },
+            {
+              doc_id: "doc2",
+              document_name: "Circular B",
+              version_label: "v1",
+              category: "circular",
+              authority_rank: 70,
+              effective_date: "2025-08-01",
+              page_number: 2,
+              snippet: "Condonation fee is Rs. 750.",
+            },
+          ],
+          citations: [
+            {
+              source_number: 1,
+              doc_id: "doc1",
+              document_name: "Academic Regulations",
+              version_label: "v1",
+              page_number: 2,
+              chunk_id: "c1",
+              snippet: "Students must maintain 75% attendance.",
+              category: "regulations",
+              effective_date: "2025-07-01",
+            },
+          ],
+          graph_traversal_used: true,
+          graph_trigger_reason: "exception_or_condonation",
+          graph_extra_chunks_added: 1,
+          graph_facts_used: ["Medical Condonation --[REQUIRES]--> Fee (v1, p.2)"],
+          latency_ms: 145.2,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+    await screen.findByText(/Services: Ready/i);
+
+    await user.type(
+      screen.getByLabelText(/Your question/i),
+      "What is the attendance rule and condonation fee?"
+    );
+    await user.click(screen.getByRole("button", { name: /Ask Question/i }));
+
+    expect(await screen.findByText(/Policy Conflict Flagged:/i)).toBeInTheDocument();
+    expect(screen.getByText(/Academic Regulations/i)).toBeInTheDocument();
+    // Verify student view omits developer debug telemetry & clutter
+    expect(screen.queryByRole("button", { name: /View citations|Showing citations/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/145\.2 ms/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Verified graph links used/i)).not.toBeInTheDocument();
+    const pdfLink = screen.getByRole("link", { name: /Open PDF page 2/i });
+    expect(pdfLink).toHaveAttribute(
+      "href",
+      "/api/v1/documents/doc1/pdf?version_label=v1#page=2"
+    );
+
+    expect(screen.queryByRole("button", { name: /Send Follow-up/i })).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/Your question/i), "What deadline applies?");
+    await user.click(screen.getByRole("button", { name: /Ask Question/i }));
+
+    await waitFor(() => {
+      const askCalls = fetchMock.mock.calls.filter(([u]) =>
+        getRequestUrl(u).endsWith("/api/v1/ask")
+      );
+      expect(askCalls).toHaveLength(2);
+    });
+
+    // Verify most recent question/answer and its citations both appear at the top
+    const answersSection = screen.getByLabelText(/Ask university policy question/i);
+    const answerQuestions = await within(answersSection).findAllByText(
+      /What is the attendance rule and condonation fee\?|What deadline applies\?/i
+    );
+    expect(answerQuestions[0]).toHaveTextContent(/What deadline applies\?/i);
+    expect(answerQuestions[1]).toHaveTextContent(/What is the attendance rule and condonation fee\?/i);
+
+    const citationsPanel = screen.getByLabelText(/Verified Citations/i);
+    const citationQuestions = await within(citationsPanel).findAllByText(
+      /What is the attendance rule and condonation fee\?|What deadline applies\?/i
+    );
+    expect(citationQuestions[0]).toHaveTextContent(/What deadline applies\?/i);
+    expect(citationQuestions[1]).toHaveTextContent(/What is the attendance rule and condonation fee\?/i);
+  });
+
+  it("authenticates admin, shows upload stage progress, approves go-live, and updates authority policy", async () => {
+    const user = userEvent.setup();
+    let approved = false;
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = getRequestUrl(input);
+      const method = init?.method || "GET";
+
+      if (url.endsWith("/health/ready")) {
+        return mockJsonResponse({
+          status: "ready",
+          services: {
+            neo4j: { status: "ok", latency_ms: 5.0, detail: "OK", models_present: null },
+            ollama: { status: "ok", latency_ms: 10.0, detail: "OK", models_present: {} },
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/admin/login")) {
+        const rawBody = typeof init?.body === "string" ? init.body : "";
+        if (rawBody.includes("WrongPassword123")) {
+          return mockJsonResponse(
+            {
+              error: {
+                code: "INVALID_CREDENTIALS",
+                message: "Invalid username or password.",
+                request_id: "req-1",
+                details: null,
+              },
+            },
+            401
+          );
+        }
+        return mockJsonResponse({
+          access_token: "tok-123",
+          token_type: "bearer",
+          expires_at: "2026-12-19T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/api/v1/admin/me")) {
+        return mockJsonResponse({ id: 1, username: "admin" });
+      }
+      if (url.includes("/api/v1/admin/jobs?")) {
+        return mockJsonResponse({
+          total: 1,
+          limit: 30,
+          offset: 0,
+          items: [
+            {
+              job_id: "job-1",
+              doc_id: "d1",
+              version_id: "d1:v1",
+              title: "Sample Regs",
+              version_label: "v1",
+              category: "regulations",
+              original_filename: "sample.pdf",
+              stored_filename: "uuid.pdf",
+              uploaded_by: "admin",
+              status: approved ? "ACTIVE" : "PENDING_REVIEW",
+              last_completed_step: approved ? "ACTIVE" : "PENDING_REVIEW",
+              failed_step: null,
+              error_message: null,
+              page_count: 2,
+              ocr_pages: [],
+              low_confidence_pages: [],
+              needs_review: false,
+              chunk_count: 2,
+              graph_entities_count: 4,
+              graph_relations_count: 2,
+              graph_warnings: 0,
+              graph_warning_messages: [],
+              graph_chunks_done: 2,
+              graph_chunks_total: 2,
+              graph_chunks_skipped: 0,
+              effective_date: "2025-07-01",
+              academic_year: "2025-26",
+              applicable_programs: ["ALL"],
+              replaces_version_id: null,
+              approved_by: approved ? "admin" : null,
+              approved_at: approved ? "2026-12-18T00:01:00Z" : null,
+              retired_by: null,
+              retired_at: null,
+              retirement_reason: null,
+              created_at: "2026-12-18T00:00:00Z",
+              updated_at: "2026-12-18T00:00:05Z",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/documents/upload")) {
+        return mockJsonResponse(
+          {
+            job_id: "job-1",
+            doc_id: "d1",
+            version_id: "d1:v1",
+            title: "Sample Regs",
+            version_label: "v1",
+            category: "regulations",
+            status: "VALIDATED",
+            page_count: 2,
+            duplicate: false,
+            message: "PDF validated and queued for background ingestion.",
+          },
+          202
+        );
+      }
+      if (url.endsWith("/api/v1/admin/jobs/job-1")) {
+        return mockJsonResponse({
+          job_id: "job-1",
+          doc_id: "d1",
+          version_id: "d1:v1",
+          title: "Sample Regs",
+          version_label: "v1",
+          category: "regulations",
+          original_filename: "sample.pdf",
+          stored_filename: "uuid.pdf",
+          uploaded_by: "admin",
+          status: "PENDING_REVIEW",
+          last_completed_step: "PENDING_REVIEW",
+          failed_step: null,
+          error_message: null,
+          page_count: 2,
+          ocr_pages: [],
+          low_confidence_pages: [],
+          needs_review: false,
+          chunk_count: 2,
+          graph_entities_count: 4,
+          graph_relations_count: 2,
+          graph_warnings: 0,
+          graph_warning_messages: [],
+          graph_chunks_done: 2,
+          graph_chunks_total: 2,
+          graph_chunks_skipped: 0,
+          effective_date: "2025-07-01",
+          academic_year: "2025-26",
+          applicable_programs: ["ALL"],
+          replaces_version_id: null,
+          approved_by: null,
+          approved_at: null,
+          retired_by: null,
+          retired_at: null,
+          retirement_reason: null,
+          created_at: "2026-12-18T00:00:00Z",
+          updated_at: "2026-12-18T00:00:05Z",
+        });
+      }
+      if (url.includes("/api/v1/admin/versions?")) {
+        return mockJsonResponse({
+          total: 1,
+          limit: 50,
+          offset: 0,
+          items: [
+            {
+              doc_id: "d1",
+              document_name: "Sample Regs",
+              version_id: "d1:v1",
+              version_label: "v1",
+              category: "regulations",
+              status: approved ? "ACTIVE" : "PENDING_REVIEW",
+              effective_date: "2025-07-01",
+              academic_year: "2025-26",
+              applicable_programs: ["ALL"],
+              page_count: 2,
+              chunk_count: 2,
+              needs_review: false,
+              uploaded_by: "admin",
+              uploaded_at: "2026-12-18T00:00:00Z",
+              graph_entities_count: 4,
+              graph_relations_count: 2,
+              graph_warnings: 0,
+              graph_warning_messages: [],
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/versions/d1%3Av1/approve")) {
+        approved = true;
+        return mockJsonResponse({
+          doc_id: "d1",
+          document_name: "Sample Regs",
+          version_id: "d1:v1",
+          version_label: "v1",
+          category: "regulations",
+          status: "ACTIVE",
+          effective_date: "2025-07-01",
+          academic_year: "2025-26",
+          applicable_programs: ["ALL"],
+          page_count: 2,
+          chunk_count: 2,
+          needs_review: false,
+          uploaded_by: "admin",
+          uploaded_at: "2026-12-18T00:00:00Z",
+          graph_entities_count: 4,
+          graph_relations_count: 2,
+          graph_warnings: 0,
+          graph_warning_messages: [],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/authority-policies")) {
+        return mockJsonResponse({
+          items: [
+            {
+              category: "regulations",
+              rank: 100,
+              description: "University academic regulations",
+              updated_by: "system",
+              updated_at: "2026-12-18T00:00:00Z",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/authority-policies/regulations") && method === "PUT") {
+        return mockJsonResponse({
+          category: "regulations",
+          rank: 120,
+          description: "Highest precedence",
+          updated_by: "admin",
+          updated_at: "2026-12-18T00:00:00Z",
+        });
+      }
+      if (url.includes("/api/v1/admin/graph/pending")) {
+        return mockJsonResponse({ total: 0, limit: 30, offset: 0, items: [] });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /Admin Console/i }));
+
+    await user.type(screen.getByLabelText(/^Username$/i), "admin");
+    await user.type(screen.getByLabelText(/^Password$/i), "WrongPassword123");
+    await user.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    const loginErr = await screen.findByText(/Check your username and password\./i);
+    expect(loginErr).toBeInTheDocument();
+    expect(loginErr.closest("form")).not.toBeNull();
+
+    await user.clear(screen.getByLabelText(/^Password$/i));
+    expect(screen.queryByText(/Check your username and password\./i)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText(/^Password$/i), "StrongPassword123");
+    await user.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    expect(
+      await screen.findByRole("heading", { name: /Admin Governance Console/i })
+    ).toBeInTheDocument();
+
+    // Verify Admin Governance Console overview renders first, and selecting each left-sidebar
+    // service isolates only that service view while the sidebar stays permanently fixed.
+    expect(screen.queryByLabelText(/PDF file/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Collapse admin sidebar/i })).not.toBeInTheDocument();
+
+    const sidebar = screen.getByLabelText(/Admin services navigation/i);
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Upload University PDF/i.test(btn.textContent || "")
+      )!
+    );
+    expect(screen.queryByRole("heading", { name: /Background Ingestion Jobs/i })).not.toBeInTheDocument();
+
+    const pdfFile = new File(["%PDF-1.4\n%%EOF"], "sample.pdf", { type: "application/pdf" });
+    await user.upload(screen.getByLabelText(/PDF file/i), pdfFile);
+    await user.click(screen.getByRole("button", { name: /Upload and Process PDF/i }));
+
+    expect(await screen.findByText(/Job Progress: Sample Regs/i)).toBeInTheDocument();
+    expect(screen.getByText(/Graph chunks: 2\/2/i)).toBeInTheDocument();
+
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Background Ingestion Jobs/i.test(btn.textContent || "")
+      )!
+    );
+    expect(await screen.findByRole("heading", { name: /Background Ingestion Jobs/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/PDF file/i)).not.toBeInTheDocument();
+
+    // Approve Go-Live lives in Background Ingestion Jobs
+    await user.click(screen.getByRole("button", { name: /Approve Go-Live/i }));
+    await user.click(screen.getByRole("button", { name: /Confirm Go-Live/i }));
+    expect(await screen.findByText(/Sample Regs \(v1\) is now ACTIVE/i)).toBeInTheDocument();
+
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Versions and Actions/i.test(btn.textContent || "")
+      )!
+    );
+    // Versions and Actions no longer renders Approve Go-Live button
+    expect(screen.queryByRole("button", { name: /Approve Go-Live/i })).not.toBeInTheDocument();
+
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Authority and Graph Review/i.test(btn.textContent || "")
+      )!
+    );
+    // Verify Pending Inferred Graph Relationships appears before Authority Rank Policy
+    const governanceHeadings = screen
+      .getAllByRole("heading")
+      .map((h) => h.textContent || "");
+    const pendingIdx = governanceHeadings.findIndex((t) =>
+      /Pending Inferred Graph Relationships/i.test(t)
+    );
+    const authorityIdx = governanceHeadings.findIndex((t) =>
+      /Authority Rank Policy/i.test(t)
+    );
+    expect(pendingIdx).toBeGreaterThan(-1);
+    expect(authorityIdx).toBeGreaterThan(pendingIdx);
+    const rankInput = screen.getByLabelText(/Rank \(1 to 1000\)/i);
+    await user.clear(rankInput);
+    await user.type(rankInput, "120");
+    await user.click(screen.getByRole("button", { name: /Save Authority Rank/i }));
+
+    expect(await screen.findByText(/Saved authority policy: regulations = rank 120/i)).toBeInTheDocument();
+
+    // Switching to another service must clear notices from the previous service
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Upload University PDF/i.test(btn.textContent || "")
+      )!
+    );
+    expect(screen.queryByText(/Saved authority policy: regulations = rank 120/i)).not.toBeInTheDocument();
+
+    expect(fetchMock).toHaveBeenCalled();
+  });
+
+  it("displays retry countdown timer when login rate limit is triggered", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = getRequestUrl(input);
+      if (url.endsWith("/health/ready")) {
+        return mockJsonResponse({
+          status: "ready",
+          services: {
+            neo4j: { status: "ok", latency_ms: 5.0, detail: "OK", models_present: null },
+            ollama: { status: "ok", latency_ms: 10.0, detail: "OK", models_present: {} },
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/admin/login")) {
+        return mockJsonResponse(
+          {
+            error: {
+              code: "RATE_LIMIT_EXCEEDED",
+              message: "Too many failed login attempts. Try again in 1m 55s.",
+              request_id: "req-429",
+              details: { retry_after_seconds: 115 },
+            },
+          },
+          429
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /Admin Console/i }));
+    await user.type(screen.getByLabelText(/^Username$/i), "admin");
+    await user.type(screen.getByLabelText(/^Password$/i), "WrongPass123");
+    await user.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    expect(
+      await screen.findByText(/Too many failed login attempts\. Try again in 1m 5\ds \(re-login at .+\)\./i)
+    ).toBeInTheDocument();
+    const retryBtn = screen.getByRole("button", { name: /Re-login in 1m 5\ds/i });
+    expect(retryBtn).toBeDisabled();
+  });
+});

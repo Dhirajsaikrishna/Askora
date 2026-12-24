@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
+import math
 import secrets
 import time
 
@@ -74,6 +75,52 @@ def create_or_update_admin(db_path: str, username: str, password: str) -> AdminU
     return AdminUser(id=user_id, username=clean_username)
 
 
+def _format_wait_duration(seconds: int) -> str:
+    """Format remaining lockout seconds into a readable minute/second label."""
+    mins, secs = divmod(max(1, seconds), 60)
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def _remaining_lockout_seconds(
+    conn,
+    *,
+    column: str,
+    value: str,
+    cutoff: float,
+    now_ts: float,
+    max_attempts: int,
+    window_seconds: int,
+) -> int:
+    """Return remaining lockout seconds after continuous failed attempts, or 0 if allowed."""
+    # `column` is strictly an internal literal ("client_ip" or "username"), never user input.
+    last_success_row = conn.execute(
+        f"""
+        SELECT COALESCE(MAX(attempted_at), 0.0) AS last_ok
+        FROM login_attempts
+        WHERE {column} = ? AND success = 1 AND attempted_at >= ?
+        """,
+        (value, cutoff),
+    ).fetchone()
+    effective_cutoff = max(cutoff, float(last_success_row["last_ok"]))
+
+    rows = conn.execute(
+        f"""
+        SELECT attempted_at
+        FROM login_attempts
+        WHERE {column} = ? AND success = 0 AND attempted_at > ?
+        ORDER BY attempted_at DESC
+        LIMIT ?
+        """,
+        (value, effective_cutoff, max_attempts),
+    ).fetchall()
+    if len(rows) < max_attempts:
+        return 0
+    latest_fail_ts = float(rows[0]["attempted_at"])
+    return max(1, math.ceil((latest_fail_ts + window_seconds) - now_ts))
+
+
 def _check_rate_limit(
     conn,
     *,
@@ -82,36 +129,41 @@ def _check_rate_limit(
     max_attempts: int,
     window_seconds: int,
 ) -> None:
-    """Block brute-force login bursts per IP and per username."""
-    cutoff = time.time() - window_seconds
+    """Block brute-force login bursts per IP and per username and return retry wait time."""
+    now_ts = time.time()
+    cutoff = now_ts - window_seconds
 
-    ip_failures = conn.execute(
-        """
-        SELECT COUNT(*) AS cnt
-        FROM login_attempts
-        WHERE client_ip = ? AND success = 0 AND attempted_at >= ?
-        """,
-        (client_ip, cutoff),
-    ).fetchone()["cnt"]
+    ip_wait = _remaining_lockout_seconds(
+        conn,
+        column="client_ip",
+        value=client_ip,
+        cutoff=cutoff,
+        now_ts=now_ts,
+        max_attempts=max_attempts,
+        window_seconds=window_seconds,
+    )
+    user_wait = _remaining_lockout_seconds(
+        conn,
+        column="username",
+        value=username,
+        cutoff=cutoff,
+        now_ts=now_ts,
+        max_attempts=max_attempts,
+        window_seconds=window_seconds,
+    )
+    retry_after_seconds = max(ip_wait, user_wait)
 
-    user_failures = conn.execute(
-        """
-        SELECT COUNT(*) AS cnt
-        FROM login_attempts
-        WHERE username = ? AND success = 0 AND attempted_at >= ?
-        """,
-        (username, cutoff),
-    ).fetchone()["cnt"]
-
-    if ip_failures >= max_attempts or user_failures >= max_attempts:
+    if retry_after_seconds > 0:
         logger.warning(
             "Admin login rate limit triggered",
-            extra={"context": {"client_ip": client_ip}},
+            extra={"context": {"client_ip": client_ip, "retry_after_seconds": retry_after_seconds}},
         )
+        wait_label = _format_wait_duration(retry_after_seconds)
         raise AppError(
             status_code=429,
             code="RATE_LIMIT_EXCEEDED",
-            message="Too many failed login attempts. Please wait and try again.",
+            message=f"Too many failed login attempts. Try again in {wait_label}.",
+            details={"retry_after_seconds": retry_after_seconds},
         )
 
 
