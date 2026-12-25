@@ -604,12 +604,13 @@ async def update_version_metadata_in_neo4j(
     *,
     settings: Settings,
     version_id: str,
+    document_name: str | None = None,
     category: str | None = None,
     effective_date: str | None = None,
     academic_year: str | None = None,
     applicable_programs: list[str] | None = None,
 ) -> DocumentVersionRecord:
-    """Update category, effective date, academic year, or applicable programs on a version."""
+    """Update document title, category, effective date, academic year, or applicable programs."""
     driver = _open_driver(settings)
 
     async def _update() -> DocumentVersionRecord:
@@ -617,7 +618,8 @@ async def update_version_metadata_in_neo4j(
             res = await session.run(
                 """
                 MATCH (d:SourceDocument)-[:HAS_VERSION]->(v:DocumentVersion {version_id: $version_id})
-                SET v.category = coalesce($category, v.category),
+                SET d.title = coalesce($document_name, d.title),
+                    v.category = coalesce($category, v.category),
                     d.category = coalesce($category, d.category),
                     v.effective_date = coalesce($effective_date, v.effective_date),
                     v.academic_year = coalesce($academic_year, v.academic_year),
@@ -650,6 +652,7 @@ async def update_version_metadata_in_neo4j(
                        v.retirement_reason AS retirement_reason
                 """,
                 version_id=version_id,
+                document_name=document_name,
                 category=category,
                 effective_date=effective_date,
                 academic_year=academic_year,

@@ -160,6 +160,7 @@ describe("University FAQ Frontend (Student & Admin)", () => {
   it("authenticates admin, shows upload stage progress, approves go-live, and updates authority policy", async () => {
     const user = userEvent.setup();
     let approved = false;
+    let docTitle = "Sample Regs";
 
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = getRequestUrl(input);
@@ -208,7 +209,7 @@ describe("University FAQ Frontend (Student & Admin)", () => {
               job_id: "job-1",
               doc_id: "d1",
               version_id: "d1:v1",
-              title: "Sample Regs",
+              title: docTitle,
               version_label: "v1",
               category: "regulations",
               original_filename: "sample.pdf",
@@ -225,8 +226,10 @@ describe("University FAQ Frontend (Student & Admin)", () => {
               chunk_count: 2,
               graph_entities_count: 4,
               graph_relations_count: 2,
-              graph_warnings: 0,
-              graph_warning_messages: [],
+              graph_warnings: 1,
+              graph_warning_messages: [
+                "d1:v1:p1:0: dropped ungrounded entity (quote mismatch)",
+              ],
               graph_chunks_done: 2,
               graph_chunks_total: 2,
               graph_chunks_skipped: 0,
@@ -310,7 +313,7 @@ describe("University FAQ Frontend (Student & Admin)", () => {
           items: [
             {
               doc_id: "d1",
-              document_name: "Sample Regs",
+              document_name: docTitle,
               version_id: "d1:v1",
               version_label: "v1",
               category: "regulations",
@@ -325,10 +328,75 @@ describe("University FAQ Frontend (Student & Admin)", () => {
               uploaded_at: "2026-12-18T00:00:00Z",
               graph_entities_count: 4,
               graph_relations_count: 2,
-              graph_warnings: 0,
-              graph_warning_messages: [],
+              graph_warnings: 1,
+              graph_warning_messages: [
+                "d1:v1:p1:0: dropped ungrounded entity (quote mismatch)",
+              ],
             },
           ],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/versions/d1%3Av1/graph")) {
+        return mockJsonResponse({
+          version_id: "d1:v1",
+          entities: [
+            {
+              entity_id: "ent-1",
+              entity_type: "AttendanceRequirement",
+              name: "75% Attendance",
+              summary: "Minimum 75% attendance required.",
+              key_value: "75%",
+              source_chunk_ids: ["c1"],
+              page_numbers: [1],
+              extraction_type: "extracted",
+              review_status: "approved",
+            },
+          ],
+          relations: [
+            {
+              rel_id: "rel-1",
+              relation_type: "APPLIES_TO",
+              source_entity_id: "ent-1",
+              source_name: "75% Attendance",
+              source_label: "AttendanceRequirement",
+              target_entity_id: "ent-2",
+              target_name: "B.Tech",
+              target_label: "Program",
+              version_id: "d1:v1",
+              document_name: docTitle,
+              source_chunk_id: "c1",
+              page_number: 1,
+              evidence_quote: "B.Tech students must maintain 75% attendance.",
+              extraction_type: "extracted",
+              review_status: "approved",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/versions/d1%3Av1/metadata") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        if (body.document_name) {
+          docTitle = body.document_name;
+        }
+        return mockJsonResponse({
+          doc_id: "d1",
+          document_name: docTitle,
+          version_id: "d1:v1",
+          version_label: "v1",
+          category: body.category || "regulations",
+          status: approved ? "ACTIVE" : "PENDING_REVIEW",
+          effective_date: body.effective_date || "2025-07-01",
+          academic_year: body.academic_year || "2025-26",
+          applicable_programs: ["ALL"],
+          page_count: 2,
+          chunk_count: 2,
+          needs_review: false,
+          uploaded_by: "admin",
+          uploaded_at: "2026-12-18T00:00:00Z",
+          graph_entities_count: 4,
+          graph_relations_count: 2,
+          graph_warnings: 1,
+          graph_warning_messages: [],
         });
       }
       if (url.endsWith("/api/v1/admin/versions/d1%3Av1/approve")) {
@@ -442,6 +510,22 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     );
     // Versions and Actions no longer renders Approve Go-Live button
     expect(screen.queryByRole("button", { name: /Approve Go-Live/i })).not.toBeInTheDocument();
+
+    // Edit Metadata allows renaming Document title
+    await user.click(screen.getByRole("button", { name: /Edit Metadata/i }));
+    const editTitleInput = screen.getByLabelText(/Document title/i);
+    await user.clear(editTitleInput);
+    await user.type(editTitleInput, "Academic Regulations 2025-26");
+    await user.click(screen.getByRole("button", { name: /Save Settings/i }));
+    expect(await screen.findByText(/Updated metadata for Academic Regulations 2025-26 \(v1\)/i)).toBeInTheDocument();
+    expect(screen.getByText("Academic Regulations 2025-26")).toBeInTheDocument();
+
+    // Clicking Inspect Graph displays Entities and Relationships without Validation Warnings list
+    await user.click(screen.getByRole("button", { name: /Inspect Graph/i }));
+    expect(await screen.findByRole("heading", { name: /Knowledge Graph Details \(d1:v1\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /Relationships \(1\)/i })).toBeInTheDocument();
+    expect(screen.getByText(/B\.Tech students must maintain 75% attendance\./i)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /Validation Warnings/i })).not.toBeInTheDocument();
 
     await user.click(
       Array.from(sidebar.querySelectorAll("button")).find((btn) =>

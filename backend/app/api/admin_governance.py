@@ -87,6 +87,7 @@ class RetireVersionRequest(BaseModel):
 class UpdateVersionMetadataRequest(BaseModel):
     """Optional governance metadata updates for an existing version."""
 
+    document_name: str | None = Field(default=None, min_length=1, max_length=160)
     category: str | None = Field(default=None, max_length=48)
     effective_date: str | None = Field(default=None, max_length=32)
     academic_year: str | None = Field(default=None, max_length=16)
@@ -157,7 +158,7 @@ async def get_version_detail(
 @router.patch(
     "/versions/{version_id}/metadata",
     response_model=VersionItem,
-    summary="Update category, effective date, academic year, or applicable programs",
+    summary="Update document title, category, effective date, academic year, or applicable programs",
 )
 async def patch_version_metadata(
     version_id: str,
@@ -166,6 +167,16 @@ async def patch_version_metadata(
     settings: Settings = Depends(get_settings),
 ) -> VersionItem:
     """Update governance metadata on a DocumentVersion in Neo4j and SQLite."""
+    clean_title: str | None = None
+    if payload.document_name is not None:
+        clean_title = payload.document_name.strip()[:160]
+        if not clean_title:
+            raise AppError(
+                status_code=422,
+                code="INVALID_DOCUMENT_TITLE",
+                message="document_name cannot be empty.",
+            )
+
     clean_category = (
         payload.category.strip().lower().replace(" ", "_") if payload.category else None
     )
@@ -192,6 +203,7 @@ async def patch_version_metadata(
     updated = await update_version_metadata_in_neo4j(
         settings=settings,
         version_id=version_id,
+        document_name=clean_title,
         category=clean_category,
         effective_date=clean_eff_date,
         academic_year=clean_year,
@@ -200,6 +212,7 @@ async def patch_version_metadata(
     update_job_version_metadata(
         settings.sqlite_db_path,
         version_id=version_id,
+        document_name=clean_title,
         category=clean_category,
         effective_date=clean_eff_date,
         academic_year=clean_year,

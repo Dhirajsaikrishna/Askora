@@ -410,3 +410,72 @@ def test_explicit_null_supersedes_overrides_stale_replaces_version_id(tmp_path: 
 
     assert res.status_code == 200
     assert mock_approve.await_args.kwargs["supersedes_version_id"] is None
+
+
+def test_patch_version_metadata_updates_document_title_and_rejects_blank(tmp_path: Path) -> None:
+    """PATCH /versions/{version_id}/metadata updates document title in Neo4j and SQLite."""
+    settings = _m3_settings(tmp_path)
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+    headers = _auth_headers(client, settings)
+
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Academic regulations content for rename check.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    with (
+        patch("app.services.ingestion_worker.embed_texts", new=AsyncMock(return_value=[[0.01] * 768])),
+        patch("app.services.ingestion_worker.store_document_version", new=AsyncMock(return_value=(False, 1))),
+    ):
+        up = client.post(
+            "/api/v1/admin/documents/upload",
+            headers=headers,
+            data={"title": "2025-2026", "version_label": "v1", "category": "regulations"},
+            files={"file": ("regs.pdf", pdf_bytes, "application/pdf")},
+        )
+    version_id = up.json()["version_id"]
+    job_id = up.json()["job_id"]
+
+    bad_res = client.patch(
+        f"/api/v1/admin/versions/{version_id}/metadata",
+        headers=headers,
+        json={"document_name": "   "},
+    )
+    assert bad_res.status_code == 422
+
+    updated_record = DocumentVersionRecord(
+        doc_id=up.json()["doc_id"],
+        document_name="B.Tech Academic Regulations 2025-26",
+        version_id=version_id,
+        version_label="v1",
+        category="regulations",
+        status="ACTIVE",
+        effective_date="2025-07-01",
+        academic_year="2025-26",
+        applicable_programs=["ALL"],
+        page_count=1,
+        chunk_count=1,
+        needs_review=False,
+        uploaded_by="admin_m3",
+        uploaded_at="2025-07-01T00:00:00Z",
+    )
+
+    with patch(
+        "app.api.admin_governance.update_version_metadata_in_neo4j",
+        new=AsyncMock(return_value=updated_record),
+    ) as mock_neo4j_update:
+        ok_res = client.patch(
+            f"/api/v1/admin/versions/{version_id}/metadata",
+            headers=headers,
+            json={"document_name": "  B.Tech Academic Regulations 2025-26  "},
+        )
+
+    assert ok_res.status_code == 200
+    assert ok_res.json()["document_name"] == "B.Tech Academic Regulations 2025-26"
+    assert mock_neo4j_update.await_args.kwargs["document_name"] == "B.Tech Academic Regulations 2025-26"
+
+    job_res = client.get(f"/api/v1/admin/jobs/{job_id}", headers=headers)
+    assert job_res.status_code == 200
+    assert job_res.json()["title"] == "B.Tech Academic Regulations 2025-26"

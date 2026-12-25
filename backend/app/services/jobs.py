@@ -377,18 +377,20 @@ def update_job_version_metadata(
     db_path: str,
     *,
     version_id: str,
+    document_name: str | None = None,
     category: str | None = None,
     effective_date: str | None = None,
     academic_year: str | None = None,
     applicable_programs: list[str] | None = None,
 ) -> None:
-    """Update version governance metadata in SQLite job rows."""
+    """Update document title and version governance metadata in SQLite job rows."""
     now_iso = _utc_now_iso()
     with get_sqlite_connection(db_path) as conn:
         conn.execute(
             """
             UPDATE ingestion_jobs
-            SET category = COALESCE(?, category),
+            SET title = COALESCE(?, title),
+                category = COALESCE(?, category),
                 effective_date = COALESCE(?, effective_date),
                 academic_year = COALESCE(?, academic_year),
                 applicable_programs_json = COALESCE(?, applicable_programs_json),
@@ -396,6 +398,7 @@ def update_job_version_metadata(
             WHERE version_id = ?
             """,
             (
+                document_name,
                 category,
                 effective_date,
                 academic_year,

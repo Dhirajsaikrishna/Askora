@@ -200,6 +200,7 @@ export function AdminPage() {
   const [ackLowConfidence, setAckLowConfidence] = useState(false);
 
   const [editTarget, setEditTarget] = useState<DocumentVersionItem | null>(null);
+  const [editTitle, setEditTitle] = useState("");
   const [editCategory, setEditCategory] = useState("");
   const [editEffDate, setEditEffDate] = useState("");
   const [editYear, setEditYear] = useState("");
@@ -475,6 +476,7 @@ export function AdminPage() {
     setNotice(null);
     try {
       const updated = await updateVersionMetadata(token, editTarget.version_id, {
+        document_name: editTitle.trim(),
         category: editCategory,
         effective_date: editEffDate,
         academic_year: editYear,
@@ -1209,6 +1211,18 @@ export function AdminPage() {
               </h3>
               <div className="row-wrap">
                 <div className="field-group">
+                  <label htmlFor="edit-title">Document title</label>
+                  <input
+                    id="edit-title"
+                    type="text"
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    minLength={1}
+                    maxLength={160}
+                    required
+                  />
+                </div>
+                <div className="field-group">
                   <label htmlFor="edit-cat">Category</label>
                   <input
                     id="edit-cat"
@@ -1340,6 +1354,7 @@ export function AdminPage() {
                             className="btn btn-sm"
                             onClick={() => {
                               setEditTarget(v);
+                              setEditTitle(v.document_name);
                               setEditCategory(v.category);
                               setEditEffDate(v.effective_date);
                               setEditYear(v.academic_year);
@@ -1374,7 +1389,7 @@ export function AdminPage() {
           </div>
 
           {inspectedGraph && (
-            <div className="panel stack-sm">
+            <div className="panel stack-md">
               <div className="row-wrap" style={{ justifyContent: "space-between" }}>
                 <h3>Knowledge Graph Details ({inspectedGraph.version_id})</h3>
                 <button
@@ -1386,31 +1401,90 @@ export function AdminPage() {
                 </button>
               </div>
               <p className="help-text">
-                Entities: {inspectedGraph.entities.length} | Relations: {inspectedGraph.relations.length}
+                Entities: {inspectedGraph.entities.length} | Relations:{" "}
+                {inspectedGraph.relations.length}
               </p>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Type</th>
-                      <th>Name</th>
-                      <th>Key Value</th>
-                      <th>Pages</th>
-                      <th>Summary</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {inspectedGraph.entities.map((ent) => (
-                      <tr key={ent.entity_id}>
-                        <td className="mono">{ent.entity_type}</td>
-                        <td>{ent.name}</td>
-                        <td className="mono">{ent.key_value || "-"}</td>
-                        <td className="mono">{ent.page_numbers.join(", ")}</td>
-                        <td>{ent.summary}</td>
+
+              <div className="stack-sm">
+                <h4>Entities ({inspectedGraph.entities.length})</h4>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Type</th>
+                        <th>Name</th>
+                        <th>Key Value</th>
+                        <th>Pages</th>
+                        <th>Summary</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {inspectedGraph.entities.length === 0 && (
+                        <tr>
+                          <td colSpan={5}>No entities extracted for this version.</td>
+                        </tr>
+                      )}
+                      {inspectedGraph.entities.map((ent) => (
+                        <tr key={ent.entity_id}>
+                          <td className="mono">{ent.entity_type}</td>
+                          <td>{ent.name}</td>
+                          <td className="mono">{ent.key_value || "-"}</td>
+                          <td className="mono">{ent.page_numbers.join(", ")}</td>
+                          <td>{ent.summary}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="stack-sm">
+                <h4>Relationships ({inspectedGraph.relations.length})</h4>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Relationship</th>
+                        <th>Status</th>
+                        <th>Page</th>
+                        <th>Evidence Quote</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {inspectedGraph.relations.length === 0 && (
+                        <tr>
+                          <td colSpan={4}>No relationships stored for this version.</td>
+                        </tr>
+                      )}
+                      {inspectedGraph.relations.map((rel) => (
+                        <tr key={rel.rel_id}>
+                          <td>
+                            <strong>{rel.source_name}</strong>{" "}
+                            <span className="help-text">({rel.source_label})</span>{" "}
+                            <span className="mono">-[{rel.relation_type}]-&gt;</span>{" "}
+                            <strong>{rel.target_name}</strong>{" "}
+                            <span className="help-text">({rel.target_label})</span>
+                          </td>
+                          <td>
+                            <span
+                              className={
+                                rel.review_status === "approved"
+                                  ? "badge badge-active"
+                                  : rel.review_status === "pending_review"
+                                  ? "badge badge-pending"
+                                  : "badge"
+                              }
+                            >
+                              {rel.extraction_type} | {rel.review_status}
+                            </span>
+                          </td>
+                          <td className="mono">p.{rel.page_number}</td>
+                          <td>"{rel.evidence_quote}"</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}

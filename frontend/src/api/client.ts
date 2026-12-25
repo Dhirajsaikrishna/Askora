@@ -266,6 +266,7 @@ export async function updateVersionMetadata(
   token: string,
   versionId: string,
   payload: {
+    document_name?: string;
     category?: string;
     effective_date?: string;
     academic_year?: string;
