@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     # --- FastAPI Application ---
-    app_name: str = Field(default="University Student FAQ System")
+    app_name: str = Field(default="Askora")
     app_env: str = Field(default="development")
     app_host: str = Field(default="127.0.0.1")
     app_port: int = Field(default=8000, ge=1, le=65535)

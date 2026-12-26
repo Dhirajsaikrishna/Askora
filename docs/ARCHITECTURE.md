@@ -1,6 +1,6 @@
 # System Architecture
 
-This document describes the architecture, data flows, Neo4j schema, and security controls of the **University Student FAQ System (Local Graph RAG)**.
+This document describes the architecture, data flows, Neo4j schema, and security controls of **Askora (Local Graph RAG University Policy Assistant)**.
 
 ---
 

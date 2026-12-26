@@ -34,7 +34,7 @@ def test_health_live_and_security_headers() -> None:
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok",
-        "service": "University Student FAQ System",
+        "service": "Askora",
         "environment": "development",
     }
     assert response.headers["X-Request-ID"] == "req-m0-check"

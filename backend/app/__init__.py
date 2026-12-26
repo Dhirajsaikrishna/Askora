@@ -1,1 +1,1 @@
-"""University Student FAQ System backend package."""
+"""Askora (Local Graph RAG University Policy Assistant) backend package."""

@@ -1,4 +1,4 @@
-# University Student FAQ System (Local Graph RAG)
+# Askora — University Policy Assistant (Local Graph RAG)
 
 A local-first Question & Answering web application for university academic regulations, circulars, fee notices, exam guidelines, and handbooks using **FastAPI**, **Neo4j 5.26**, **Ollama**, **Tesseract OCR**, and **React**.
 

@@ -1,4 +1,4 @@
-"""FastAPI application entry point for the University Student FAQ System."""
+"""FastAPI application entry point for Askora (Local Graph RAG University Policy Assistant)."""
 
 from contextlib import asynccontextmanager
 import logging

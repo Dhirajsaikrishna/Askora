@@ -1,6 +1,6 @@
 # Known Limitations & Engineering Assumptions
 
-This document states the verified limitations and assumptions of the local University Student FAQ System as of Milestone 8.
+This document states the verified limitations and assumptions of **Askora** (local University Student FAQ System) as of Milestone 8.
 
 1. **CPU Graph Extraction Throughput (`qwen2.5:3b`)**
    - Measured locally on Intel i7-1355U (CPU-only, 15.7 GB RAM): `qwen2.5:3b` structured JSON graph extraction averaged **`47.78 seconds` per extracted chunk** on the 2-page synthetic sample PDF (`79.63 minutes` projected for a 50-page PDF at that skip ratio).

@@ -36,8 +36,10 @@ logs/
 node_modules/
 frontend/dist/
 
-# OS / IDE clutter
+# OS / IDE / Agent clutter
 .DS_Store
 Thumbs.db
 .vscode/
+.agents/
+*.zip
 data/real_pdfs/
