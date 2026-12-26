@@ -14,6 +14,9 @@ from app.services.ingestion_worker import run_ingestion_job
 from app.services.jobs import (
     IngestionJobRecord,
     create_job,
+    delete_job_artifacts_dir,
+    delete_single_job_by_id,
+    delete_stored_pdf_safely,
     find_existing_version_job,
     find_latest_job_by_doc_id,
     get_job,
@@ -275,4 +278,45 @@ def reprocess_document(
         page_count=latest.page_count,
         duplicate=False,
         message="Reprocessing job queued from stored PDF.",
+    )
+
+
+class DeleteJobResponse(BaseModel):
+    """Summary of deleting one ingestion job history entry."""
+
+    deleted_job_id: str
+    deleted_artifacts: bool
+    deleted_pdfs: int
+
+
+@router.delete(
+    "/jobs/{job_id}",
+    response_model=DeleteJobResponse,
+    summary="Delete a single ingestion job record",
+)
+def delete_ingestion_job(
+    job_id: str,
+    confirm_delete: bool = Query(default=False),
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> DeleteJobResponse:
+    """Remove one job row and its checkpoints; blocks deleting the only job for an ACTIVE version."""
+    if not confirm_delete:
+        raise AppError(
+            status_code=422,
+            code="CONFIRMATION_REQUIRED",
+            message="Set confirm_delete=true to permanently delete this job record.",
+        )
+
+    deleted_job_id, orphan_pdf = delete_single_job_by_id(settings.sqlite_db_path, job_id)
+    deleted_artifacts = delete_job_artifacts_dir(settings.job_artifacts_dir, deleted_job_id)
+
+    deleted_pdfs = 0
+    if orphan_pdf and delete_stored_pdf_safely(settings.upload_dir, orphan_pdf):
+        deleted_pdfs = 1
+
+    return DeleteJobResponse(
+        deleted_job_id=deleted_job_id,
+        deleted_artifacts=deleted_artifacts,
+        deleted_pdfs=deleted_pdfs,
     )

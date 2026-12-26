@@ -148,6 +148,22 @@ export interface DocumentVersionItem {
   retired_by: string | null;
   retired_at: string | null;
   retirement_reason: string | null;
+  reactivated_by?: string | null;
+  reactivated_at?: string | null;
+  reactivation_reason?: string | null;
+}
+
+export interface DeleteVersionResponse {
+  deleted_version_id: string;
+  deleted_chunks: number;
+  deleted_jobs: number;
+  deleted_pdfs: number;
+}
+
+export interface DeleteJobResponse {
+  deleted_job_id: string;
+  deleted_artifacts: boolean;
+  deleted_pdfs: number;
 }
 
 export interface PaginatedResponse<T> {

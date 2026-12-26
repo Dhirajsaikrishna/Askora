@@ -131,6 +131,9 @@ class DocumentVersionRecord:
     retired_by: str | None = None
     retired_at: str | None = None
     retirement_reason: str | None = None
+    reactivated_by: str | None = None
+    reactivated_at: str | None = None
+    reactivation_reason: str | None = None
 
 
 def _row_to_version_record(row: dict, *, status_override: str | None = None, approved_by_override: str | None = None, approved_at_override: str | None = None) -> DocumentVersionRecord:
@@ -159,6 +162,9 @@ def _row_to_version_record(row: dict, *, status_override: str | None = None, app
         retired_by=row.get("retired_by"),
         retired_at=row.get("retired_at"),
         retirement_reason=row.get("retirement_reason"),
+        reactivated_by=row.get("reactivated_by"),
+        reactivated_at=row.get("reactivated_at"),
+        reactivation_reason=row.get("reactivation_reason"),
     )
 
 
@@ -571,7 +577,10 @@ async def retire_document_version(
                        v.superseded_by AS superseded_by,
                        v.retired_by AS retired_by,
                        v.retired_at AS retired_at,
-                       v.retirement_reason AS retirement_reason
+                       v.retirement_reason AS retirement_reason,
+                       v.reactivated_by AS reactivated_by,
+                       v.reactivated_at AS reactivated_at,
+                       v.reactivation_reason AS reactivation_reason
                 """,
                 version_id=version_id,
                 admin=admin_username,
@@ -595,6 +604,242 @@ async def retire_document_version(
         raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database authentication failed.") from exc
     except (ServiceUnavailable, Neo4jError, OSError, TimeoutError) as exc:
         logger.warning("Neo4j unavailable during retire: %s", type(exc).__name__)
+        raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database is currently unavailable.") from exc
+    finally:
+        await driver.close()
+
+
+async def reactivate_document_version(
+    *,
+    settings: Settings,
+    version_id: str,
+    admin_username: str,
+    reason: str = "Reactivated by administrator",
+    acknowledge_low_confidence: bool = False,
+) -> DocumentVersionRecord:
+    """Restore a RETIRED version back to ACTIVE while keeping prior retirement audit metadata."""
+    driver = _open_driver(settings)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    async def _reactivate() -> DocumentVersionRecord:
+        async with driver.session(database=settings.neo4j_database) as session:
+            async with await session.begin_transaction() as tx:
+                res = await tx.run(
+                    """
+                    MATCH (d:SourceDocument)-[:HAS_VERSION]->(v:DocumentVersion {version_id: $version_id})
+                    OPTIONAL MATCH (v)-[:CONTAINS]->(c:TextChunk)
+                    RETURN d.doc_id AS doc_id,
+                           d.title AS document_name,
+                           v.version_id AS version_id,
+                           v.version_label AS version_label,
+                           coalesce(v.category, d.category, 'general') AS category,
+                           v.status AS status,
+                           coalesce(v.effective_date, '') AS effective_date,
+                           coalesce(v.academic_year, 'ALL') AS academic_year,
+                           coalesce(v.applicable_programs, ['ALL']) AS applicable_programs,
+                           coalesce(v.page_count, 0) AS page_count,
+                           count(c) AS chunk_count,
+                           coalesce(v.validation_passed, false) AS validation_passed,
+                           coalesce(v.needs_review, false) AS needs_review,
+                           coalesce(v.uploaded_by, '') AS uploaded_by,
+                           coalesce(v.uploaded_at, '') AS uploaded_at,
+                           coalesce(v.graph_entities_count, 0) AS graph_entities_count,
+                           coalesce(v.graph_relations_count, 0) AS graph_relations_count,
+                           coalesce(v.graph_warnings, 0) AS graph_warnings,
+                           coalesce(v.graph_warning_messages, []) AS graph_warning_messages,
+                           v.approved_by AS approved_by,
+                           v.approved_at AS approved_at,
+                           v.superseded_by AS superseded_by,
+                           v.retired_by AS retired_by,
+                           v.retired_at AS retired_at,
+                           v.retirement_reason AS retirement_reason,
+                           v.reactivated_by AS reactivated_by,
+                           v.reactivated_at AS reactivated_at,
+                           v.reactivation_reason AS reactivation_reason
+                    """,
+                    version_id=version_id,
+                )
+                row = await res.single()
+                if row is None:
+                    raise AppError(404, "VERSION_NOT_FOUND", "Document version not found.")
+
+                if row["status"] == "ACTIVE":
+                    raise AppError(
+                        status_code=409,
+                        code="VERSION_ALREADY_ACTIVE",
+                        message="This document version is already ACTIVE.",
+                    )
+                if row["status"] != "RETIRED":
+                    raise AppError(
+                        status_code=409,
+                        code="INVALID_STATUS_TRANSITION",
+                        message=f"Only RETIRED versions can be reactivated (current status: {row['status']}).",
+                    )
+                if not bool(row["validation_passed"]) or int(row["chunk_count"]) == 0:
+                    raise AppError(
+                        status_code=422,
+                        code="VALIDATION_NOT_PASSED",
+                        message="Version cannot be reactivated without passing validation and having indexed chunks.",
+                    )
+                if bool(row["needs_review"]) and not acknowledge_low_confidence:
+                    raise AppError(
+                        status_code=422,
+                        code="LOW_CONFIDENCE_REVIEW_REQUIRED",
+                        message=(
+                            "This version contains low-confidence OCR pages. "
+                            "Set acknowledge_low_confidence=true after reviewing."
+                        ),
+                    )
+
+                clean_reason = reason[:240]
+                await tx.run(
+                    """
+                    MATCH (v:DocumentVersion {version_id: $version_id})
+                    SET v.status = 'ACTIVE',
+                        v.approved_by = $admin,
+                        v.approved_at = $now,
+                        v.reactivated_by = $admin,
+                        v.reactivated_at = $now,
+                        v.reactivation_reason = $reason
+                    """,
+                    version_id=version_id,
+                    admin=admin_username,
+                    now=now_iso,
+                    reason=clean_reason,
+                )
+                await tx.commit()
+
+                record = dict(row)
+                record["reactivated_by"] = admin_username
+                record["reactivated_at"] = now_iso
+                record["reactivation_reason"] = clean_reason
+                return _row_to_version_record(
+                    record,
+                    status_override="ACTIVE",
+                    approved_by_override=admin_username,
+                    approved_at_override=now_iso,
+                )
+
+    try:
+        return await retry_with_backoff(
+            lambda: asyncio.wait_for(_reactivate(), timeout=15.0),
+            max_retries=settings.neo4j_max_retries,
+            retryable_exceptions=(OSError, TimeoutError, ServiceUnavailable),
+        )
+    except AppError:
+        raise
+    except AuthError as exc:
+        raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database authentication failed.") from exc
+    except (ServiceUnavailable, Neo4jError, OSError, TimeoutError) as exc:
+        logger.warning("Neo4j unavailable during reactivate: %s", type(exc).__name__)
+        raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database is currently unavailable.") from exc
+    finally:
+        await driver.close()
+
+
+async def delete_document_version(
+    *,
+    settings: Settings,
+    version_id: str,
+) -> int | None:
+    """Permanently delete a non-ACTIVE version, its chunks, and version-scoped graph data.
+
+    Returns the number of deleted TextChunk nodes, or None if the version was not in Neo4j.
+    """
+    driver = _open_driver(settings)
+
+    async def _delete() -> int | None:
+        async with driver.session(database=settings.neo4j_database) as session:
+            async with await session.begin_transaction() as tx:
+                res = await tx.run(
+                    """
+                    MATCH (v:DocumentVersion {version_id: $version_id})
+                    OPTIONAL MATCH (d:SourceDocument)-[:HAS_VERSION]->(v)
+                    RETURN v.status AS status, d.doc_id AS doc_id
+                    """,
+                    version_id=version_id,
+                )
+                row = await res.single()
+                if row is None:
+                    await tx.commit()
+                    return None
+
+                if row["status"] == "ACTIVE":
+                    raise AppError(
+                        status_code=409,
+                        code="VERSION_ACTIVE_DELETE_BLOCKED",
+                        message="Retire this version before deleting it.",
+                    )
+
+                doc_id = row["doc_id"]
+
+                # Clean version-scoped graph edges and domain entities first.
+                await tx.run(
+                    """
+                    MATCH ()-[r:APPLIES_TO|HAS_DEADLINE|REQUIRES|AFFECTS|SUPPORTED_BY]->()
+                    WHERE r.version_id = $version_id
+                    DELETE r
+                    """,
+                    version_id=version_id,
+                )
+                await tx.run(
+                    """
+                    MATCH (n)
+                    WHERE (n:Rule OR n:AttendanceRequirement OR n:Fee OR n:Deadline)
+                      AND n.version_id = $version_id
+                    DETACH DELETE n
+                    """,
+                    version_id=version_id,
+                )
+
+                # Delete all chunks owned by this version and count them.
+                chunk_res = await tx.run(
+                    """
+                    MATCH (v:DocumentVersion {version_id: $version_id})-[:CONTAINS]->(c:TextChunk)
+                    WITH collect(c) AS chunks
+                    FOREACH (ch IN chunks | DETACH DELETE ch)
+                    RETURN size(chunks) AS deleted_chunks
+                    """,
+                    version_id=version_id,
+                )
+                chunk_row = await chunk_res.single()
+                deleted_chunks = int(chunk_row["deleted_chunks"]) if chunk_row else 0
+
+                # Remove the DocumentVersion node itself.
+                await tx.run(
+                    """
+                    MATCH (v:DocumentVersion {version_id: $version_id})
+                    DETACH DELETE v
+                    """,
+                    version_id=version_id,
+                )
+
+                # Remove the parent SourceDocument only when no versions remain.
+                if doc_id:
+                    await tx.run(
+                        """
+                        MATCH (d:SourceDocument {doc_id: $doc_id})
+                        WHERE NOT (d)-[:HAS_VERSION]->(:DocumentVersion)
+                        DETACH DELETE d
+                        """,
+                        doc_id=doc_id,
+                    )
+
+                await tx.commit()
+                return deleted_chunks
+
+    try:
+        return await retry_with_backoff(
+            lambda: asyncio.wait_for(_delete(), timeout=15.0),
+            max_retries=settings.neo4j_max_retries,
+            retryable_exceptions=(OSError, TimeoutError, ServiceUnavailable),
+        )
+    except AppError:
+        raise
+    except AuthError as exc:
+        raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database authentication failed.") from exc
+    except (ServiceUnavailable, Neo4jError, OSError, TimeoutError) as exc:
+        logger.warning("Neo4j unavailable during delete: %s", type(exc).__name__)
         raise AppError(503, "NEO4J_UNAVAILABLE", "Neo4j database is currently unavailable.") from exc
     finally:
         await driver.close()
@@ -649,7 +894,10 @@ async def update_version_metadata_in_neo4j(
                        v.superseded_by AS superseded_by,
                        v.retired_by AS retired_by,
                        v.retired_at AS retired_at,
-                       v.retirement_reason AS retirement_reason
+                       v.retirement_reason AS retirement_reason,
+                       v.reactivated_by AS reactivated_by,
+                       v.reactivated_at AS reactivated_at,
+                       v.reactivation_reason AS reactivation_reason
                 """,
                 version_id=version_id,
                 document_name=document_name,
@@ -730,7 +978,10 @@ async def list_document_versions(
                        v.superseded_by AS superseded_by,
                        v.retired_by AS retired_by,
                        v.retired_at AS retired_at,
-                       v.retirement_reason AS retirement_reason
+                       v.retirement_reason AS retirement_reason,
+                       v.reactivated_by AS reactivated_by,
+                       v.reactivated_at AS reactivated_at,
+                       v.reactivation_reason AS reactivation_reason
                 ORDER BY uploaded_at DESC
                 SKIP $offset
                 LIMIT $limit
@@ -794,7 +1045,10 @@ async def get_document_version(
                        v.superseded_by AS superseded_by,
                        v.retired_by AS retired_by,
                        v.retired_at AS retired_at,
-                       v.retirement_reason AS retirement_reason
+                       v.retirement_reason AS retirement_reason,
+                       v.reactivated_by AS reactivated_by,
+                       v.reactivated_at AS reactivated_at,
+                       v.reactivation_reason AS reactivation_reason
                 """,
                 version_id=version_id,
             )

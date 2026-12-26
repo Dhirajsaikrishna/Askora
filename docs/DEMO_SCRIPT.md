@@ -20,8 +20,8 @@ Confirm output prints **`System is READY`** and URLs:
 
 ## 2. Admin Governance Walkthrough (2–3 minutes)
 
-1. Open `http://127.0.0.1:5173` -> notice the green **`Services: Ready`** indicator.
-2. Click **`Admin Console`** -> sign in on the centered login card with your local admin username and password (protected by a 5-attempt / 2-minute rate limit with countdown).
+1. Open `http://127.0.0.1:5173` -> notice the green status indicator on the **`Askora`** Student FAQ header.
+2. Click **`Admin Portal`** -> sign in on the centered login card with your local admin username and password (protected by a 5-attempt / 2-minute rate limit with countdown) and notice **`Services: Ready`**.
 3. **Upload a PDF**:
    - In the left sidebar, click **Document Ingestion → Upload University PDF**.
    - Select `data\samples\sample_academic_regulations.pdf`, set category `regulations`, effective date `2025-07-01`, academic year `2025-26`, programs `B.Tech`, and click **`Upload and Process PDF`**.
@@ -50,8 +50,8 @@ Confirm output prints **`System is READY`** and URLs:
 4. **Abstention (No Guessing)**:
    - Ask: `What is the campus shuttle bus schedule to the airport?`
    - Show the **`Abstained (NO_ACTIVE_CHUNKS / LOW_RELEVANCE_EVIDENCE)`** banner proving the system refuses to guess when evidence is missing.
-5. **Retire / Withdraw Test (Optional)**:
-   - In **Admin Console → Policy Governance → Versions and Actions**, click **`Retire`** on the version -> ask the attendance question again in **Student FAQ** -> show it immediately stops retrieving retired rules.
+5. **Retire / Reactivate / Delete & Withdraw Test (Optional)**:
+   - In **Admin Portal → Policy Governance → Versions and Actions**, click **`Retire`** on the version -> ask the attendance question again in **Student FAQ** -> show it immediately stops retrieving retired rules. You can then click **`Reactivate`** to restore it, or click **`Delete`** (only enabled after retiring) to permanently remove a non-`ACTIVE` version.
 
 ---
 

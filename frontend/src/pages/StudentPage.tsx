@@ -76,6 +76,9 @@ export function StudentPage() {
         aria-label="Ask university policy question"
       >
         <div className="student-hero-head">
+          <p className="student-hero-greeting">
+            Hey Students! <span aria-hidden="true">👋</span>
+          </p>
           <h1>Your University, Your Questions</h1>
           <p className="help-text">
             Answers are grounded strictly in verified university PDFs. Missing or conflicting rules are flagged directly.

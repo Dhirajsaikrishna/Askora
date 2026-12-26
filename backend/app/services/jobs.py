@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import re
+import shutil
 from typing import Any
 
 from pydantic import BaseModel
@@ -62,6 +63,9 @@ class IngestionJobRecord(BaseModel):
     retired_by: str | None = None
     retired_at: str | None = None
     retirement_reason: str | None = None
+    reactivated_by: str | None = None
+    reactivated_at: str | None = None
+    reactivation_reason: str | None = None
     created_at: str
     updated_at: str
 
@@ -106,6 +110,9 @@ def _row_to_job(row: Any) -> IngestionJobRecord:
         retired_by=row["retired_by"],
         retired_at=row["retired_at"],
         retirement_reason=row["retirement_reason"],
+        reactivated_by=row["reactivated_by"],
+        reactivated_at=row["reactivated_at"],
+        reactivation_reason=row["reactivation_reason"],
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
@@ -332,8 +339,11 @@ def sync_version_lifecycle_in_jobs(
     retired_by: str | None = None,
     retired_at: str | None = None,
     retirement_reason: str | None = None,
+    reactivated_by: str | None = None,
+    reactivated_at: str | None = None,
+    reactivation_reason: str | None = None,
 ) -> None:
-    """Mirror Neo4j version approval/supersession/retirement states into SQLite job rows."""
+    """Mirror Neo4j version approval/supersession/retirement/reactivation states into SQLite job rows."""
     now_iso = _utc_now_iso()
     with get_sqlite_connection(db_path) as conn:
         conn.execute(
@@ -346,6 +356,9 @@ def sync_version_lifecycle_in_jobs(
                 retired_by = COALESCE(?, retired_by),
                 retired_at = COALESCE(?, retired_at),
                 retirement_reason = COALESCE(?, retirement_reason),
+                reactivated_by = COALESCE(?, reactivated_by),
+                reactivated_at = COALESCE(?, reactivated_at),
+                reactivation_reason = COALESCE(?, reactivation_reason),
                 updated_at = ?
             WHERE version_id = ?
             """,
@@ -357,6 +370,9 @@ def sync_version_lifecycle_in_jobs(
                 retired_by,
                 retired_at,
                 retirement_reason,
+                reactivated_by,
+                reactivated_at,
+                reactivation_reason,
                 now_iso,
                 version_id,
             ),
@@ -463,3 +479,101 @@ def load_step_artifact(artifacts_dir: str, job_id: str, step_name: str) -> Any |
     if not path.is_file():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def delete_jobs_by_version_id(db_path: str, version_id: str) -> tuple[list[str], list[str]]:
+    """Delete all ingestion_jobs rows for `version_id` and return (job_ids, orphan_pdf_filenames)."""
+    with get_sqlite_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT job_id, stored_filename FROM ingestion_jobs WHERE version_id = ?",
+            (version_id,),
+        ).fetchall()
+        if not rows:
+            return [], []
+
+        job_ids = [str(r["job_id"]) for r in rows]
+        candidate_files = sorted({str(r["stored_filename"]) for r in rows if r["stored_filename"]})
+
+        conn.execute("DELETE FROM ingestion_jobs WHERE version_id = ?", (version_id,))
+
+        orphan_files: list[str] = []
+        for filename in candidate_files:
+            still_used = conn.execute(
+                "SELECT 1 FROM ingestion_jobs WHERE stored_filename = ? LIMIT 1",
+                (filename,),
+            ).fetchone()
+            if still_used is None:
+                orphan_files.append(filename)
+        return job_ids, orphan_files
+
+
+def delete_single_job_by_id(db_path: str, job_id: str) -> tuple[str, str | None]:
+    """Delete one ingestion job row, blocking removal of the sole job for an ACTIVE version.
+
+    Returns (deleted_job_id, orphan_pdf_filename_if_unused).
+    """
+    with get_sqlite_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT job_id, version_id, status, stored_filename FROM ingestion_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise AppError(status_code=404, code="JOB_NOT_FOUND", message="Ingestion job not found.")
+
+        version_id = str(row["version_id"])
+        status = str(row["status"])
+        stored_filename = str(row["stored_filename"] or "")
+
+        if status == "ACTIVE":
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM ingestion_jobs WHERE version_id = ?",
+                (version_id,),
+            ).fetchone()
+            if int(count_row["cnt"]) <= 1:
+                raise AppError(
+                    status_code=409,
+                    code="LAST_ACTIVE_JOB_DELETE_BLOCKED",
+                    message=(
+                        "This is the only job record for an ACTIVE version. "
+                        "Retire the version from Versions and Actions before deleting it."
+                    ),
+                )
+
+        conn.execute("DELETE FROM ingestion_jobs WHERE job_id = ?", (job_id,))
+
+        orphan_filename: str | None = None
+        if stored_filename:
+            still_used = conn.execute(
+                "SELECT 1 FROM ingestion_jobs WHERE stored_filename = ? LIMIT 1",
+                (stored_filename,),
+            ).fetchone()
+            if still_used is None:
+                orphan_filename = stored_filename
+
+        return str(row["job_id"]), orphan_filename
+
+
+def delete_job_artifacts_dir(artifacts_dir: str, job_id: str) -> bool:
+    """Safely remove saved checkpoint directory for one job ID."""
+    if not _SAFE_JOB_ID_RE.match(job_id):
+        return False
+    base = Path(artifacts_dir).resolve()
+    target = (base / job_id).resolve()
+    if base not in target.parents or not target.exists():
+        return False
+    shutil.rmtree(target, ignore_errors=False)
+    return True
+
+
+def delete_stored_pdf_safely(upload_dir: str, stored_filename: str) -> bool:
+    """Safely unlink one server-generated PDF file if it stays strictly inside `upload_dir`."""
+    if not stored_filename or Path(stored_filename).name != stored_filename:
+        return False
+    if ".." in stored_filename or "/" in stored_filename or "\\" in stored_filename:
+        return False
+    base = Path(upload_dir).resolve()
+    target = (base / stored_filename).resolve()
+    if base not in target.parents or not target.is_file():
+        return False
+    target.unlink()
+    return True

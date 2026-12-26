@@ -23,9 +23,9 @@
   --status-warn-text: #7a4612;
   --status-err-bg: #f5e6e6;
   --status-err-text: #842323;
-  --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --font-serif: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
   --font-sans: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "IBM Plex Mono", Consolas, monospace;
+  --font-mono: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
   --radius: 5px;
 }
 
@@ -121,8 +121,9 @@ h3 {
 }
 
 .topbar-inner {
-  max-width: 1180px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  margin: 0;
   padding: 12px 20px;
   display: flex;
   flex-wrap: wrap;
@@ -164,8 +165,9 @@ h3 {
 
 .brand-title {
   font-family: var(--font-serif);
-  font-size: 1.25rem;
+  font-size: 1.75rem;
   font-weight: 700;
+  line-height: 1.15;
   color: var(--text-primary);
 }
 
@@ -182,6 +184,9 @@ h3 {
 }
 
 .nav-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   appearance: none;
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-muted);
@@ -192,6 +197,12 @@ h3 {
   font-size: 0.9rem;
   font-weight: 600;
   cursor: pointer;
+}
+
+.admin-avatar-icon {
+  display: block;
+  flex-shrink: 0;
+  border-radius: 50%;
 }
 
 .nav-tab[aria-current="page"] {
@@ -218,6 +229,25 @@ h3 {
   background-color: var(--status-err-bg);
   color: var(--status-err-text);
   border-color: #dcb8b8;
+}
+
+.health-dot {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.health-dot-ok {
+  background-color: #2e8b57;
+  border-color: #1f633e;
+}
+
+.health-dot-down {
+  background-color: #c92a2a;
+  border-color: #931d1d;
 }
 
 .main-container {
@@ -273,11 +303,21 @@ h3 {
 
 .student-main-stage-empty {
   min-height: calc(100vh - 210px);
-  justify-content: center;
+  justify-content: flex-start;
+  padding-top: 100px;
 }
 
 .student-hero-head {
   text-align: center;
+}
+
+.student-hero-greeting {
+  margin: 0 0 6px;
+  font-family: var(--font-sans);
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.25;
+  color: #000000;
 }
 
 .student-hero-head h1 {

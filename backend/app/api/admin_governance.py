@@ -12,8 +12,10 @@ from app.core.errors import AppError
 from app.db.neo4j_repo import (
     DocumentVersionRecord,
     approve_version_go_live,
+    delete_document_version,
     get_document_version,
     list_document_versions,
+    reactivate_document_version,
     retire_document_version,
     update_version_metadata_in_neo4j,
 )
@@ -24,6 +26,9 @@ from app.services.authority import (
     upsert_authority_policy,
 )
 from app.services.jobs import (
+    delete_job_artifacts_dir,
+    delete_jobs_by_version_id,
+    delete_stored_pdf_safely,
     find_latest_job_by_version_id,
     sync_version_lifecycle_in_jobs,
     update_job_version_metadata,
@@ -60,6 +65,9 @@ class VersionItem(BaseModel):
     retired_by: str | None = None
     retired_at: str | None = None
     retirement_reason: str | None = None
+    reactivated_by: str | None = None
+    reactivated_at: str | None = None
+    reactivation_reason: str | None = None
 
 
 class VersionListResponse(BaseModel):
@@ -82,6 +90,22 @@ class RetireVersionRequest(BaseModel):
     """Payload to withdraw an obsolete or erroneous version."""
 
     reason: str = Field(default="Withdrawn by administrator", min_length=3, max_length=240)
+
+
+class ReactivateVersionRequest(BaseModel):
+    """Payload to restore a RETIRED version back to ACTIVE."""
+
+    reason: str = Field(default="Reactivated by administrator", min_length=3, max_length=240)
+    acknowledge_low_confidence: bool = False
+
+
+class DeleteVersionResponse(BaseModel):
+    """Summary of permanent deletion across Neo4j, SQLite, checkpoints, and disk."""
+
+    deleted_version_id: str
+    deleted_chunks: int
+    deleted_jobs: int
+    deleted_pdfs: int
 
 
 class UpdateVersionMetadataRequest(BaseModel):
@@ -295,6 +319,91 @@ async def retire_version(
         retirement_reason=retired.retirement_reason,
     )
     return _to_version_item(retired)
+
+
+@router.post(
+    "/versions/{version_id}/reactivate",
+    response_model=VersionItem,
+    summary="Reactivate a RETIRED document version",
+)
+async def reactivate_version(
+    version_id: str,
+    payload: ReactivateVersionRequest,
+    admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> VersionItem:
+    """Restore a RETIRED version back to ACTIVE while preserving retirement audit history."""
+    reactivated = await reactivate_document_version(
+        settings=settings,
+        version_id=version_id,
+        admin_username=admin.username,
+        reason=payload.reason,
+        acknowledge_low_confidence=payload.acknowledge_low_confidence,
+    )
+    sync_version_lifecycle_in_jobs(
+        settings.sqlite_db_path,
+        version_id=version_id,
+        status="ACTIVE",
+        approved_by=reactivated.approved_by,
+        approved_at=reactivated.approved_at,
+        reactivated_by=reactivated.reactivated_by,
+        reactivated_at=reactivated.reactivated_at,
+        reactivation_reason=reactivated.reactivation_reason,
+    )
+    return _to_version_item(reactivated)
+
+
+@router.delete(
+    "/versions/{version_id}",
+    response_model=DeleteVersionResponse,
+    summary="Permanently delete a non-ACTIVE document version",
+)
+async def delete_version(
+    version_id: str,
+    confirm_delete: bool = Query(default=False),
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> DeleteVersionResponse:
+    """Delete a non-ACTIVE version, its chunks, version-scoped graph data, job rows, and PDF."""
+    if not confirm_delete:
+        raise AppError(
+            status_code=422,
+            code="CONFIRMATION_REQUIRED",
+            message="Set confirm_delete=true to permanently delete this version.",
+        )
+
+    latest_job = find_latest_job_by_version_id(settings.sqlite_db_path, version_id)
+    if latest_job is not None and latest_job.status == "ACTIVE":
+        raise AppError(
+            status_code=409,
+            code="VERSION_ACTIVE_DELETE_BLOCKED",
+            message="Retire this version before deleting it.",
+        )
+
+    deleted_chunks = await delete_document_version(settings=settings, version_id=version_id)
+    deleted_job_ids, orphan_pdfs = delete_jobs_by_version_id(settings.sqlite_db_path, version_id)
+
+    if deleted_chunks is None and not deleted_job_ids:
+        raise AppError(
+            status_code=404,
+            code="VERSION_NOT_FOUND",
+            message="Document version not found.",
+        )
+
+    for job_id in deleted_job_ids:
+        delete_job_artifacts_dir(settings.job_artifacts_dir, job_id)
+
+    deleted_pdfs = 0
+    for stored_filename in orphan_pdfs:
+        if delete_stored_pdf_safely(settings.upload_dir, stored_filename):
+            deleted_pdfs += 1
+
+    return DeleteVersionResponse(
+        deleted_version_id=version_id,
+        deleted_chunks=deleted_chunks or 0,
+        deleted_jobs=len(deleted_job_ids),
+        deleted_pdfs=deleted_pdfs,
+    )
 
 
 @router.get(

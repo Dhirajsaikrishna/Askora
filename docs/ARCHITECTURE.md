@@ -24,7 +24,7 @@ flowchart LR
 
 | Component | Module / Location | Responsibility |
 | --- | --- | --- |
-| **React Frontend** | `frontend/src/` | Student FAQ interface (`Your University, Your Questions` centered search, newest-first answers, right-side verified citations with PDF page links, abstentions, conflicts) and Admin Console (centered rate-limited login, fixed sidebar navigation, upload, stage tracking, Go-Live in Background Ingestion Jobs, document title/metadata editing, retire, graph inspection, authority ranks, pending graph review). |
+| **React Frontend** | `frontend/src/` | Student FAQ interface (`Askora`, `Your University, Your Questions` centered search, newest-first answers, right-side verified citations with PDF page links, abstentions, conflicts) and Admin Portal (`Askora \| Admin Portal`, centered rate-limited login, fixed sidebar navigation, upload, stage tracking, Go-Live & job cleanup in Background Ingestion Jobs, document title/metadata editing, retire/reactivate/permanent delete, graph inspection, authority ranks, pending graph review). |
 | **FastAPI API** | `backend/app/api/` | Versioned JSON REST endpoints (`/api/v1/...`), `/health/live`, `/health/ready`, structured JSON logging with `X-Request-ID`, consistent `ErrorResponse` envelopes, and security headers. |
 | **Ingestion Worker** | `backend/app/services/ingestion_worker.py` | Background task running resumable stages (`VALIDATED -> EXTRACTED -> CHUNKED -> EMBEDDED -> GRAPHED -> PENDING_REVIEW`) with per-step checkpoints. |
 | **PDF & OCR Pipeline** | `backend/app/services/pdf_ingest.py`, `ocr.py` | Signature/structure validation, SHA-256 hashing, page limit (`MAX_PDF_PAGES`), pixel-capped OCR fallback via Tesseract, header/footer removal, table preservation, and overlapping chunking. |

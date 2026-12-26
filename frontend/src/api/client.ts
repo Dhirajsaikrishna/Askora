@@ -5,6 +5,8 @@ import type {
   AskRequestPayload,
   AskResponse,
   AuthorityPolicyRecord,
+  DeleteJobResponse,
+  DeleteVersionResponse,
   DocumentVersionItem,
   HealthReadyResponse,
   IngestionJobRecord,
@@ -303,6 +305,40 @@ export async function retireVersion(
   return requestJson<DocumentVersionItem>(
     `/api/v1/admin/versions/${encodeURIComponent(versionId)}/retire`,
     { method: "POST", body: JSON.stringify({ reason }) },
+    token
+  );
+}
+
+export async function reactivateVersion(
+  token: string,
+  versionId: string,
+  payload: { reason: string; acknowledge_low_confidence: boolean }
+): Promise<DocumentVersionItem> {
+  return requestJson<DocumentVersionItem>(
+    `/api/v1/admin/versions/${encodeURIComponent(versionId)}/reactivate`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export async function deleteVersion(
+  token: string,
+  versionId: string
+): Promise<DeleteVersionResponse> {
+  return requestJson<DeleteVersionResponse>(
+    `/api/v1/admin/versions/${encodeURIComponent(versionId)}?confirm_delete=true`,
+    { method: "DELETE" },
+    token
+  );
+}
+
+export async function deleteIngestionJob(
+  token: string,
+  jobId: string
+): Promise<DeleteJobResponse> {
+  return requestJson<DeleteJobResponse>(
+    `/api/v1/admin/jobs/${encodeURIComponent(jobId)}?confirm_delete=true`,
+    { method: "DELETE" },
     token
   );
 }

@@ -4,6 +4,8 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   approveVersionGoLive,
+  deleteIngestionJob,
+  deleteVersion,
   fetchAdminProfile,
   fetchVersionGraph,
   getIngestionJob,
@@ -14,6 +16,7 @@ import {
   listPendingGraphRelations,
   loginAdmin,
   logoutAdmin,
+  reactivateVersion,
   reprocessDocument,
   resumeIngestionJob,
   retireVersion,
@@ -152,19 +155,12 @@ export function AdminPage() {
 
   // Admin sub-navigation and feedback
   const [activeTab, setActiveTab] = useState<AdminTab>("console");
-  const [ingestionOpen, setIngestionOpen] = useState<boolean>(true);
-  const [governanceOpen, setGovernanceOpen] = useState<boolean>(true);
   const [notice, setNotice] = useState<{ kind: "ok" | "err" | "warn"; text: string } | null>(null);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
 
   function selectTab(nextTab: AdminTab) {
     setActiveTab(nextTab);
     setNotice(null);
-    if (nextTab === "upload" || nextTab === "jobs") {
-      setIngestionOpen(true);
-    } else if (nextTab === "versions" || nextTab === "governance") {
-      setGovernanceOpen(true);
-    }
     if (workspaceRef.current) {
       workspaceRef.current.scrollTop = 0;
     }
@@ -208,6 +204,20 @@ export function AdminPage() {
 
   const [retireTarget, setRetireTarget] = useState<DocumentVersionItem | null>(null);
   const [retireReason, setRetireReason] = useState("Superseded or withdrawn by administration");
+
+  const [reactivateTarget, setReactivateTarget] = useState<DocumentVersionItem | null>(null);
+  const [reactivateReason, setReactivateReason] = useState("Restored by administrator");
+  const [reactivateAckLowConf, setReactivateAckLowConf] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<DocumentVersionItem | null>(null);
+
+  const [reprocessTarget, setReprocessTarget] = useState<{
+    doc_id: string;
+    title: string;
+    version_label: string;
+  } | null>(null);
+
+  const [deleteJobTarget, setDeleteJobTarget] = useState<IngestionJobRecord | null>(null);
 
   const [inspectedGraph, setInspectedGraph] = useState<VersionGraphResponse | null>(null);
 
@@ -436,17 +446,41 @@ export function AdminPage() {
     }
   }
 
-  async function handleReprocess(docId: string) {
-    if (!token) return;
+  async function handleConfirmReprocess() {
+    if (!token || !reprocessTarget) return;
     setNotice(null);
+    const targetDocId = reprocessTarget.doc_id;
     try {
-      const res = await reprocessDocument(token, docId);
+      const res = await reprocessDocument(token, targetDocId);
       const job = await getIngestionJob(token, res.job_id);
       setTrackedJob(job);
+      setReprocessTarget(null);
       setNotice({ kind: "ok", text: `Queued reprocessing job ${res.job_id}.` });
       await refreshAdminData(token);
     } catch (err) {
       handleApiError(err, "Could not reprocess document.");
+    }
+  }
+
+  async function handleConfirmDeleteJob() {
+    if (!token || !deleteJobTarget) return;
+    setNotice(null);
+    const jobId = deleteJobTarget.job_id;
+    const label = `${deleteJobTarget.title} (${deleteJobTarget.version_label})`;
+    try {
+      const summary = await deleteIngestionJob(token, jobId);
+      setDeleteJobTarget(null);
+      if (trackedJob?.job_id === jobId) {
+        setTrackedJob(null);
+      }
+      setNotice({
+        kind: "ok",
+        text: `Deleted job record for ${label} (${summary.deleted_pdfs} PDF removed).`,
+      });
+      await refreshAdminData(token);
+    } catch (err) {
+      setDeleteJobTarget(null);
+      handleApiError(err, "Could not delete job record.");
     }
   }
 
@@ -507,6 +541,48 @@ export function AdminPage() {
       await refreshAdminData(token);
     } catch (err) {
       handleApiError(err, "Retirement failed.");
+    }
+  }
+
+  async function handleConfirmReactivate(event: FormEvent) {
+    event.preventDefault();
+    if (!token || !reactivateTarget) return;
+    setNotice(null);
+    try {
+      const restored = await reactivateVersion(token, reactivateTarget.version_id, {
+        reason: reactivateReason.trim(),
+        acknowledge_low_confidence: reactivateAckLowConf,
+      });
+      setReactivateTarget(null);
+      setReactivateAckLowConf(false);
+      setNotice({
+        kind: "ok",
+        text: `Reactivated ${restored.document_name} (${restored.version_label}) back to ACTIVE.`,
+      });
+      await refreshAdminData(token);
+    } catch (err) {
+      handleApiError(err, "Reactivation failed.");
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!token || !deleteTarget) return;
+    setNotice(null);
+    const deletedId = deleteTarget.version_id;
+    const deletedName = `${deleteTarget.document_name} (${deleteTarget.version_label})`;
+    try {
+      const summary = await deleteVersion(token, deletedId);
+      setDeleteTarget(null);
+      if (inspectedGraph?.version_id === deletedId) {
+        setInspectedGraph(null);
+      }
+      setNotice({
+        kind: "ok",
+        text: `Deleted ${deletedName} (${summary.deleted_chunks} chunks, ${summary.deleted_jobs} jobs, ${summary.deleted_pdfs} PDF removed).`,
+      });
+      await refreshAdminData(token);
+    } catch (err) {
+      handleApiError(err, "Deletion failed.");
     }
   }
 
@@ -671,6 +747,23 @@ export function AdminPage() {
 
         <div className="row-wrap" style={{ alignItems: "center" }}>
           <span className="admin-user-chip" aria-label="Signed in administrator">
+            <svg
+              className="admin-avatar-icon"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <defs>
+                <clipPath id="admin-chip-avatar-clip">
+                  <circle cx="12" cy="12" r="11" />
+                </clipPath>
+              </defs>
+              <circle cx="12" cy="12" r="11" fill="#e6e6e6" />
+              <g clipPath="url(#admin-chip-avatar-clip)" fill="#b2b7ba">
+                <path d="M10 16.5 C10 15.2 9.4 14.3 8.8 13.2 C8.1 13.0 7.8 12.3 7.8 11.4 C7.8 10.6 8.1 10.1 8.5 9.9 C8.3 8.9 8.2 7.8 8.3 6.8 C8.5 5.6 9.3 5.1 10.5 5.0 C11.8 4.9 12.8 4.6 13.7 3.8 C14.0 4.3 14.2 4.8 14.3 5.2 C15.2 5.6 15.7 6.5 15.7 7.8 C15.7 8.6 15.6 9.3 15.5 9.9 C15.9 10.1 16.2 10.6 16.2 11.4 C16.2 12.3 15.9 13.0 15.2 13.2 C14.6 14.3 14 15.2 14 16.5 C16.6 17.3 19.2 18.7 20.8 20.9 L21.4 23.5 H2.6 L3.2 20.9 C4.8 18.7 7.4 17.3 10 16.5 Z" />
+              </g>
+            </svg>
             <span className="mono">{profile.username}</span>
           </span>
           <button
@@ -706,90 +799,43 @@ export function AdminPage() {
               </span>
             </button>
 
-            <button
-              type="button"
-              className="admin-sidebar-group-btn"
-              aria-expanded={ingestionOpen}
-              onClick={() => setIngestionOpen((prev) => !prev)}
-            >
-              <span className="admin-sidebar-item-left">
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path
-                    d="M3 4.5h10M3 8h10M3 11.5h6"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                    strokeLinecap="round"
-                  />
-                </svg>
-                <span>Document Ingestion</span>
-              </span>
-              <span className="mono" aria-hidden="true">{ingestionOpen ? "-" : "+"}</span>
-            </button>
-
-            {ingestionOpen && (
-              <div className="admin-sidebar-sublist">
-                <button
-                  type="button"
-                  className="admin-sidebar-subitem"
-                  aria-current={activeTab === "upload" ? "page" : undefined}
-                  onClick={() => selectTab("upload")}
-                >
-                  <span>&gt; Upload University PDF</span>
-                </button>
-                <button
-                  type="button"
-                  className="admin-sidebar-subitem"
-                  aria-current={activeTab === "jobs" ? "page" : undefined}
-                  onClick={() => selectTab("jobs")}
-                >
-                  <span>&gt; Background Ingestion Jobs</span>
-                  <span className="admin-sidebar-count">{jobs.length}</span>
-                </button>
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="admin-sidebar-group-btn"
-              aria-expanded={governanceOpen}
-              onClick={() => setGovernanceOpen((prev) => !prev)}
-            >
-              <span className="admin-sidebar-item-left">
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path
-                    d="M4 2.5h5.5L12.5 5.5v8H4v-11z"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span>Policy Governance</span>
-              </span>
-              <span className="mono" aria-hidden="true">{governanceOpen ? "-" : "+"}</span>
-            </button>
-
-            {governanceOpen && (
-              <div className="admin-sidebar-sublist">
-                <button
-                  type="button"
-                  className="admin-sidebar-subitem"
-                  aria-current={activeTab === "versions" ? "page" : undefined}
-                  onClick={() => selectTab("versions")}
-                >
-                  <span>&gt; Versions and Actions</span>
-                  <span className="admin-sidebar-count">{versions.length}</span>
-                </button>
-                <button
-                  type="button"
-                  className="admin-sidebar-subitem"
-                  aria-current={activeTab === "governance" ? "page" : undefined}
-                  onClick={() => selectTab("governance")}
-                >
-                  <span>&gt; Authority and Graph Review</span>
-                  <span className="admin-sidebar-count">{pendingEdges.length}</span>
-                </button>
-              </div>
-            )}
+            <div className="admin-sidebar-sublist">
+              <button
+                type="button"
+                className="admin-sidebar-subitem"
+                aria-current={activeTab === "upload" ? "page" : undefined}
+                onClick={() => selectTab("upload")}
+              >
+                <span>&gt; Upload University PDF</span>
+              </button>
+              <button
+                type="button"
+                className="admin-sidebar-subitem"
+                aria-current={activeTab === "jobs" ? "page" : undefined}
+                onClick={() => selectTab("jobs")}
+              >
+                <span>&gt; Background Ingestion Jobs</span>
+                <span className="admin-sidebar-count">{jobs.length}</span>
+              </button>
+              <button
+                type="button"
+                className="admin-sidebar-subitem"
+                aria-current={activeTab === "versions" ? "page" : undefined}
+                onClick={() => selectTab("versions")}
+              >
+                <span>&gt; Versions and Actions</span>
+                <span className="admin-sidebar-count">{versions.length}</span>
+              </button>
+              <button
+                type="button"
+                className="admin-sidebar-subitem"
+                aria-current={activeTab === "governance" ? "page" : undefined}
+                onClick={() => selectTab("governance")}
+              >
+                <span>&gt; Authority and Graph Review</span>
+                <span className="admin-sidebar-count">{pendingEdges.length}</span>
+              </button>
+            </div>
           </aside>
 
         <div ref={workspaceRef} className="admin-workspace stack-md">
@@ -1045,6 +1091,52 @@ export function AdminPage() {
             </form>
           </div>
 
+          {reprocessTarget && (
+            <div className="panel stack-sm" role="dialog" aria-label="Confirm reprocess">
+              <h3>
+                Confirm Reprocess: {reprocessTarget.title} ({reprocessTarget.version_label})
+              </h3>
+              <p className="help-text">
+                Confirm: do you want to reprocess this document? This queues a new background ingestion job to re-run extraction, embeddings, and graph indexing.
+              </p>
+              <div className="row-wrap">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void handleConfirmReprocess()}
+                >
+                  Confirm Reprocess
+                </button>
+                <button type="button" className="btn" onClick={() => setReprocessTarget(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {deleteJobTarget && (
+            <div className="panel stack-sm" role="dialog" aria-label="Confirm delete job">
+              <h3>
+                Confirm Delete Job: {deleteJobTarget.title} ({deleteJobTarget.version_label})
+              </h3>
+              <p className="help-text">
+                Confirm: do you want to permanently delete this job history record and its saved checkpoints? Duplicate rows can be removed without affecting an ACTIVE version in Neo4j. The sole job record for an ACTIVE version cannot be deleted until retired.
+              </p>
+              <div className="row-wrap">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void handleConfirmDeleteJob()}
+                >
+                  Confirm Delete
+                </button>
+                <button type="button" className="btn" onClick={() => setDeleteJobTarget(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           {trackedJob && <JobProgressCard job={trackedJob} />}
             </section>
           )}
@@ -1098,6 +1190,52 @@ export function AdminPage() {
                 </button>
               </div>
             </form>
+          )}
+
+          {reprocessTarget && (
+            <div className="panel stack-sm" role="dialog" aria-label="Confirm reprocess">
+              <h3>
+                Confirm Reprocess: {reprocessTarget.title} ({reprocessTarget.version_label})
+              </h3>
+              <p className="help-text">
+                Confirm: do you want to reprocess this document? This queues a new background ingestion job to re-run extraction, embeddings, and graph indexing.
+              </p>
+              <div className="row-wrap">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void handleConfirmReprocess()}
+                >
+                  Confirm Reprocess
+                </button>
+                <button type="button" className="btn" onClick={() => setReprocessTarget(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {deleteJobTarget && (
+            <div className="panel stack-sm" role="dialog" aria-label="Confirm delete job">
+              <h3>
+                Confirm Delete Job: {deleteJobTarget.title} ({deleteJobTarget.version_label})
+              </h3>
+              <p className="help-text">
+                Confirm: do you want to permanently delete this job history record and its saved checkpoints? Duplicate rows can be removed without affecting an ACTIVE version in Neo4j. The sole job record for an ACTIVE version cannot be deleted until retired.
+              </p>
+              <div className="row-wrap">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void handleConfirmDeleteJob()}
+                >
+                  Confirm Delete
+                </button>
+                <button type="button" className="btn" onClick={() => setDeleteJobTarget(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
           )}
 
           {trackedJob && <JobProgressCard job={trackedJob} />}
@@ -1187,9 +1325,22 @@ export function AdminPage() {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            onClick={() => void handleReprocess(job.doc_id)}
+                            onClick={() =>
+                              setReprocessTarget({
+                                doc_id: job.doc_id,
+                                title: job.title,
+                                version_label: job.version_label,
+                              })
+                            }
                           >
                             Reprocess
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => setDeleteJobTarget(job)}
+                          >
+                            Delete
                           </button>
                         </div>
                       </td>
@@ -1298,8 +1449,84 @@ export function AdminPage() {
             </form>
           )}
 
+          {reactivateTarget && (
+            <form onSubmit={handleConfirmReactivate} className="panel stack-sm">
+              <h3>
+                Reactivate Version: {reactivateTarget.document_name} ({reactivateTarget.version_label})
+              </h3>
+              <p className="help-text">
+                Restores this retired version back to ACTIVE so students can retrieve it again. Prior retirement audit details are preserved.
+              </p>
+              <div className="field-group">
+                <label htmlFor="reactivate-reason">Reactivation reason</label>
+                <input
+                  id="reactivate-reason"
+                  type="text"
+                  value={reactivateReason}
+                  onChange={(e) => setReactivateReason(e.target.value)}
+                  minLength={3}
+                  maxLength={240}
+                  required
+                />
+              </div>
+              {reactivateTarget.needs_review && (
+                <label className="checkbox-row" htmlFor="reactivate-ack-low-conf">
+                  <input
+                    id="reactivate-ack-low-conf"
+                    type="checkbox"
+                    checked={reactivateAckLowConf}
+                    onChange={(e) => setReactivateAckLowConf(e.target.checked)}
+                    required
+                  />
+                  Acknowledge low-confidence OCR pages were reviewed before reactivating
+                </label>
+              )}
+              <div className="row-wrap">
+                <button type="submit" className="btn btn-primary">
+                  Confirm Reactivate
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setReactivateTarget(null);
+                    setReactivateAckLowConf(false);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
+          {deleteTarget && (
+            <div className="panel stack-sm" role="dialog" aria-label="Confirm permanent deletion">
+              <h3>
+                Delete Version: {deleteTarget.document_name} ({deleteTarget.version_label})
+              </h3>
+              <p className="help-text">
+                This permanently removes the version, its indexed chunks, version-scoped graph data, job history, and stored PDF file (if unused by other versions). This cannot be undone.
+              </p>
+              <div className="row-wrap">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void handleConfirmDelete()}
+                >
+                  Confirm Delete
+                </button>
+                <button type="button" className="btn" onClick={() => setDeleteTarget(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="panel stack-sm">
             <h2>Document Versions</h2>
+            <p className="help-text">
+              To permanently delete an ACTIVE version, click Retire first, then click Delete.
+            </p>
             <div className="table-wrap">
               <table>
                 <thead>
@@ -1372,6 +1599,32 @@ export function AdminPage() {
                               Retire
                             </button>
                           )}
+                          {v.status === "RETIRED" && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              onClick={() => {
+                                setReactivateTarget(v);
+                                setReactivateReason("Restored by administrator");
+                                setReactivateAckLowConf(false);
+                              }}
+                            >
+                              Reactivate
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={v.status === "ACTIVE"}
+                            title={
+                              v.status === "ACTIVE"
+                                ? "Retire this version first before deleting"
+                                : "Permanently delete this version"
+                            }
+                            onClick={() => setDeleteTarget(v)}
+                          >
+                            Delete
+                          </button>
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -1632,7 +1885,7 @@ export function AdminPage() {
         <span>
           Active Versions: {activeCount} | Pending Review: {pendingReviewCount} | Jobs: {jobs.length}
         </span>
-        <span>University Academic Policy Assistant</span>
+        <span>Askora</span>
       </footer>
     </div>
   );

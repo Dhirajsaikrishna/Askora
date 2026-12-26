@@ -41,7 +41,7 @@ describe("University FAQ Frontend (Student & Admin)", () => {
 
     render(<App />);
     expect(await screen.findByText(/Service unavailable:/i)).toBeInTheDocument();
-    expect(screen.getByText(/Services: Check Neo4j \/ Ollama/i)).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: /Services unavailable/i })).toBeInTheDocument();
   });
 
   it("handles student question, citations linking to PDF page, conflicts, and follow-up", async () => {
@@ -109,7 +109,7 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     });
 
     render(<App />);
-    await screen.findByText(/Services: Ready/i);
+    await screen.findByRole("status", { name: /Services ready/i });
 
     await user.type(
       screen.getByLabelText(/Your question/i),
@@ -451,7 +451,7 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     });
 
     render(<App />);
-    await user.click(screen.getByRole("button", { name: /Admin Console/i }));
+    await user.click(screen.getByRole("button", { name: /Admin Portal/i }));
 
     await user.type(screen.getByLabelText(/^Username$/i), "admin");
     await user.type(screen.getByLabelText(/^Password$/i), "WrongPassword123");
@@ -476,6 +476,8 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     expect(screen.queryByRole("button", { name: /Collapse admin sidebar/i })).not.toBeInTheDocument();
 
     const sidebar = screen.getByLabelText(/Admin services navigation/i);
+    expect(sidebar).not.toHaveTextContent(/Document Ingestion/i);
+    expect(sidebar).not.toHaveTextContent(/Policy Governance/i);
     await user.click(
       Array.from(sidebar.querySelectorAll("button")).find((btn) =>
         /Upload University PDF/i.test(btn.textContent || "")
@@ -592,7 +594,7 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     });
 
     render(<App />);
-    await user.click(screen.getByRole("button", { name: /Admin Console/i }));
+    await user.click(screen.getByRole("button", { name: /Admin Portal/i }));
     await user.type(screen.getByLabelText(/^Username$/i), "admin");
     await user.type(screen.getByLabelText(/^Password$/i), "WrongPass123");
     await user.click(screen.getByRole("button", { name: /Sign In/i }));
@@ -602,5 +604,287 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     ).toBeInTheDocument();
     const retryBtn = screen.getByRole("button", { name: /Re-login in 1m 5\ds/i });
     expect(retryBtn).toBeDisabled();
+  });
+
+  it("requires 2-step confirmation for reprocess, reactivate, and delete actions", async () => {
+    const user = userEvent.setup();
+    let reprocessCalls = 0;
+    let deleteJobCalls = 0;
+    let reactivateCalls = 0;
+    let deleteCalls = 0;
+    let versionStatus = "RETIRED";
+    let versionExists = true;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = getRequestUrl(input);
+      const method = init?.method || "GET";
+
+      if (url.endsWith("/health/ready")) {
+        return mockJsonResponse({
+          status: "ready",
+          services: {
+            neo4j: { status: "ok", latency_ms: 4.0, detail: "OK", models_present: null },
+            ollama: { status: "ok", latency_ms: 9.0, detail: "OK", models_present: {} },
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/admin/login")) {
+        return mockJsonResponse({
+          access_token: "tok-confirm",
+          token_type: "bearer",
+          expires_at: "2026-12-27T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/api/v1/admin/me")) {
+        return mockJsonResponse({ username: "admin", is_active: true });
+      }
+      if (url.includes("/api/v1/admin/jobs?")) {
+        return mockJsonResponse({
+          total: 1,
+          limit: 30,
+          offset: 0,
+          items: [
+            {
+              job_id: "job-r1",
+              doc_id: "doc-r1",
+              version_id: "doc-r1:v1",
+              title: "Hostel Rules",
+              version_label: "v1",
+              category: "notice",
+              original_filename: "hostel.pdf",
+              stored_filename: "hostel.pdf",
+              uploaded_by: "admin",
+              status: versionStatus,
+              last_completed_step: "PENDING_REVIEW",
+              failed_step: null,
+              error_message: null,
+              page_count: 1,
+              ocr_pages: [],
+              low_confidence_pages: [],
+              needs_review: false,
+              chunk_count: 2,
+              graph_entities_count: 0,
+              graph_relations_count: 0,
+              graph_warnings: 0,
+              graph_warning_messages: [],
+              effective_date: "2025-07-01",
+              academic_year: "2025-26",
+              applicable_programs: ["ALL"],
+              replaces_version_id: null,
+              approved_by: null,
+              approved_at: null,
+              retired_by: "admin",
+              retired_at: "2026-01-01T00:00:00Z",
+              retirement_reason: "Outdated",
+              created_at: "2025-07-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/v1/admin/versions?")) {
+        return mockJsonResponse({
+          total: versionExists ? 1 : 0,
+          limit: 50,
+          offset: 0,
+          items: versionExists
+            ? [
+                {
+                  doc_id: "doc-r1",
+                  document_name: "Hostel Rules",
+                  version_id: "doc-r1:v1",
+                  version_label: "v1",
+                  category: "notice",
+                  status: versionStatus,
+                  effective_date: "2025-07-01",
+                  academic_year: "2025-26",
+                  applicable_programs: ["ALL"],
+                  page_count: 1,
+                  chunk_count: 2,
+                  needs_review: false,
+                  uploaded_by: "admin",
+                  uploaded_at: "2025-07-01T00:00:00Z",
+                  graph_entities_count: 0,
+                  graph_relations_count: 0,
+                  graph_warnings: 0,
+                  graph_warning_messages: [],
+                  approved_by: null,
+                  approved_at: null,
+                  superseded_by: null,
+                  retired_by: "admin",
+                  retired_at: "2026-01-01T00:00:00Z",
+                  retirement_reason: "Outdated",
+                },
+              ]
+            : [],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/authority-policies")) {
+        return mockJsonResponse({ items: [] });
+      }
+      if (url.includes("/api/v1/admin/graph/pending")) {
+        return mockJsonResponse({ total: 0, limit: 30, offset: 0, items: [] });
+      }
+      if (url.endsWith("/api/v1/admin/documents/doc-r1/reprocess") && method === "POST") {
+        reprocessCalls += 1;
+        return mockJsonResponse({
+          job_id: "job-r2",
+          doc_id: "doc-r1",
+          version_id: "doc-r1:v1",
+          title: "Hostel Rules",
+          version_label: "v1",
+          category: "notice",
+          status: "VALIDATED",
+          page_count: 1,
+          duplicate: false,
+          message: "Queued",
+        });
+      }
+      if (url.endsWith("/api/v1/admin/jobs/job-r2")) {
+        return mockJsonResponse({
+          job_id: "job-r2",
+          doc_id: "doc-r1",
+          version_id: "doc-r1:v1",
+          title: "Hostel Rules",
+          version_label: "v1",
+          category: "notice",
+          original_filename: "hostel.pdf",
+          stored_filename: "hostel.pdf",
+          uploaded_by: "admin",
+          status: "PENDING_REVIEW",
+          last_completed_step: "PENDING_REVIEW",
+          failed_step: null,
+          error_message: null,
+          page_count: 1,
+          ocr_pages: [],
+          low_confidence_pages: [],
+          needs_review: false,
+          chunk_count: 2,
+          graph_entities_count: 0,
+          graph_relations_count: 0,
+          graph_warnings: 0,
+          graph_warning_messages: [],
+          effective_date: "2025-07-01",
+          academic_year: "2025-26",
+          applicable_programs: ["ALL"],
+          replaces_version_id: null,
+          approved_by: null,
+          approved_at: null,
+          retired_by: null,
+          retired_at: null,
+          retirement_reason: null,
+          created_at: "2026-01-02T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+        });
+      }
+      if (url.includes("/reactivate") && method === "POST") {
+        reactivateCalls += 1;
+        versionStatus = "ACTIVE";
+        return mockJsonResponse({
+          doc_id: "doc-r1",
+          document_name: "Hostel Rules",
+          version_id: "doc-r1:v1",
+          version_label: "v1",
+          category: "notice",
+          status: "ACTIVE",
+          effective_date: "2025-07-01",
+          academic_year: "2025-26",
+          applicable_programs: ["ALL"],
+          page_count: 1,
+          chunk_count: 2,
+          needs_review: false,
+          uploaded_by: "admin",
+          uploaded_at: "2025-07-01T00:00:00Z",
+          graph_entities_count: 0,
+          graph_relations_count: 0,
+          graph_warnings: 0,
+          graph_warning_messages: [],
+          approved_by: "admin",
+          approved_at: "2026-01-02T00:00:00Z",
+          superseded_by: null,
+          retired_by: "admin",
+          retired_at: "2026-01-01T00:00:00Z",
+          retirement_reason: "Outdated",
+        });
+      }
+      if (url.includes("/api/v1/admin/jobs/job-r1?confirm_delete=true") && method === "DELETE") {
+        deleteJobCalls += 1;
+        return mockJsonResponse({
+          deleted_job_id: "job-r1",
+          deleted_artifacts: true,
+          deleted_pdfs: 0,
+        });
+      }
+      if (url.includes("confirm_delete=true") && method === "DELETE") {
+        deleteCalls += 1;
+        versionExists = false;
+        return mockJsonResponse({
+          deleted_version_id: "doc-r1:v1",
+          deleted_chunks: 2,
+          deleted_jobs: 1,
+          deleted_pdfs: 1,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /Admin Portal/i }));
+    await user.type(screen.getByLabelText(/^Username$/i), "admin");
+    await user.type(screen.getByLabelText(/^Password$/i), "StrongPass123!");
+    await user.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    const sidebar = await screen.findByLabelText(/Admin services navigation/i);
+
+    // 1. 2-step confirmation for Reprocess
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Ingestion Job/i.test(btn.textContent || "")
+      )!
+    );
+    await user.click(await screen.findByRole("button", { name: /^Reprocess$/i }));
+    expect(reprocessCalls).toBe(0);
+    expect(await screen.findByRole("dialog", { name: /Confirm reprocess/i })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
+    expect(reprocessCalls).toBe(0);
+
+    await user.click(screen.getByRole("button", { name: /^Reprocess$/i }));
+    await user.click(await screen.findByRole("button", { name: /Confirm Reprocess/i }));
+    expect(reprocessCalls).toBe(1);
+    expect(await screen.findByText(/Queued reprocessing job job-r2/i)).toBeInTheDocument();
+
+    // 1b. 2-step confirmation for Delete inside Background Ingestion Jobs
+    await user.click(screen.getByRole("button", { name: /^Delete$/i }));
+    expect(deleteJobCalls).toBe(0);
+    expect(await screen.findByRole("dialog", { name: /Confirm delete job/i })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
+    expect(deleteJobCalls).toBe(0);
+
+    await user.click(screen.getByRole("button", { name: /^Delete$/i }));
+    await user.click(await screen.findByRole("button", { name: /Confirm Delete/i }));
+    expect(deleteJobCalls).toBe(1);
+    expect(await screen.findByText(/Deleted job record for Hostel Rules \(v1\)/i)).toBeInTheDocument();
+
+    // 2. 2-step confirmation for Delete on a RETIRED version
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Versions and Actions/i.test(btn.textContent || "")
+      )!
+    );
+    await user.click(await screen.findByRole("button", { name: /^Delete$/i }));
+    expect(deleteCalls).toBe(0);
+    expect(await screen.findByRole("dialog", { name: /Confirm permanent deletion/i })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
+    expect(deleteCalls).toBe(0);
+
+    // 3. 2-step confirmation for Reactivate on a RETIRED version
+    await user.click(screen.getByRole("button", { name: /^Reactivate$/i }));
+    expect(reactivateCalls).toBe(0);
+    await user.click(await screen.findByRole("button", { name: /Confirm Reactivate/i }));
+    expect(reactivateCalls).toBe(1);
+    expect(await screen.findByText(/Reactivated Hostel Rules \(v1\) back to ACTIVE/i)).toBeInTheDocument();
+
+    // Verify ACTIVE versions keep Delete disabled (must Retire first)
+    expect(screen.getByRole("button", { name: /^Delete$/i })).toBeDisabled();
   });
 });

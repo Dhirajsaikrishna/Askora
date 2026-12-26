@@ -111,6 +111,9 @@ def init_sqlite_db(db_path: str) -> None:
                 retired_by TEXT,
                 retired_at TEXT,
                 retirement_reason TEXT,
+                reactivated_by TEXT,
+                reactivated_at TEXT,
+                reactivation_reason TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -149,6 +152,9 @@ def init_sqlite_db(db_path: str) -> None:
         _ensure_column(conn, "ingestion_jobs", "retired_by", "TEXT")
         _ensure_column(conn, "ingestion_jobs", "retired_at", "TEXT")
         _ensure_column(conn, "ingestion_jobs", "retirement_reason", "TEXT")
+        _ensure_column(conn, "ingestion_jobs", "reactivated_by", "TEXT")
+        _ensure_column(conn, "ingestion_jobs", "reactivated_at", "TEXT")
+        _ensure_column(conn, "ingestion_jobs", "reactivation_reason", "TEXT")
         _ensure_column(conn, "ingestion_jobs", "graph_entities_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "ingestion_jobs", "graph_relations_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "ingestion_jobs", "graph_warnings", "INTEGER NOT NULL DEFAULT 0")
