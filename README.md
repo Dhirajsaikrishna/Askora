@@ -139,12 +139,10 @@ Keep your real university PDFs and evaluation JSON **outside** this repository (
 
 ## Project Documentation
 
-- [Project Plan & Requirements](docs/PROJECT_PLAN.md)
 - [System Architecture & Neo4j Schema](docs/ARCHITECTURE.md)
 - [Evaluation Guide (Baseline vs. Graph)](docs/EVALUATION_GUIDE.md)
 - [Known Limitations](docs/KNOWN_LIMITATIONS.md)
 - [Live Demo Script](docs/DEMO_SCRIPT.md)
-- [Viva Question & Answer Guide](docs/VIVA_GUIDE.md)
 
 ---
 

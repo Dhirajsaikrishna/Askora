@@ -36,10 +36,12 @@ logs/
 node_modules/
 frontend/dist/
 
-# OS / IDE / Agent clutter
+# OS / IDE / Agent clutter & local-only study notes
 .DS_Store
 Thumbs.db
 .vscode/
 .agents/
+docs/PROJECT_PLAN.md
+docs/VIVA_GUIDE.md
 *.zip
 data/real_pdfs/
