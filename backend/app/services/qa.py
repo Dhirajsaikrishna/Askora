@@ -11,6 +11,10 @@ from app.core.config import Settings
 from app.db.neo4j_graph import expand_active_graph_context
 from app.db.neo4j_repo import RetrievedChunk, hybrid_search_active_chunks
 from app.services.authority import get_category_rank_map
+from app.services.numerals import (
+    extract_roman_context_integers,
+    has_numeral_cue_around_span,
+)
 from app.services.ollama_client import chat_completion, embed_texts
 
 logger = logging.getLogger(__name__)
@@ -111,6 +115,8 @@ Rules you MUST obey:
 4. Keep the answer concise, direct, and accurate. Include exact numbers, percentages, and dates only when present in the cited source.
 5. If two <evidence> sources state conflicting values or rules, state BOTH clearly with their citations instead of choosing one.
 6. If the <evidence> blocks do not contain enough information to answer the question, output ONLY the exact token: INSUFFICIENT_EVIDENCE
+7. When tables or policies use Roman numerals (I, II, III, IV, V, etc.) for labels such as semesters, years, parts, units, or sections, treat them as equivalent to Arabic numbers (1, 2, 3, 4, 5, etc.).
+8. When answering from a table, state the section or heading (such as the hostel or department name) and list ALL matching rows with their key columns (such as room numbers, floor, room type, beds, dates, and times) instead of stopping at one row.
 """
 
 
@@ -333,18 +339,26 @@ def _extract_ungrounded_numbers(answer_text: str, cited_chunks: list[RetrievedCh
     cleaned = _SOURCE_TAG_RE.sub("", answer_text)
     cleaned = _LEADING_LIST_NUM_RE.sub("", cleaned)
 
-    answer_numbers = _NUMBER_TOKEN_RE.findall(cleaned)
-    if not answer_numbers:
+    answer_matches = list(_NUMBER_TOKEN_RE.finditer(cleaned))
+    if not answer_matches:
         return []
 
     combined_evidence = "\n".join(chunk.text for chunk in cited_chunks)
     evidence_numbers = set(_NUMBER_TOKEN_RE.findall(combined_evidence))
     evidence_bare = {num.rstrip("%") for num in evidence_numbers}
+    evidence_roman_ints = extract_roman_context_integers(combined_evidence)
 
     missing: list[str] = []
-    for num in answer_numbers:
+    for match in answer_matches:
+        num = match.group(0)
         if num in evidence_numbers or num.rstrip("%") in evidence_bare:
             continue
+        if num.isdigit():
+            val = int(num)
+            if val in evidence_roman_ints and has_numeral_cue_around_span(
+                cleaned, match.start(), match.end()
+            ):
+                continue
         missing.append(num)
     return missing
 

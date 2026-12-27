@@ -19,6 +19,7 @@ from app.db.neo4j_graph import write_version_graph_in_session
 from app.db.neo4j_schema import ensure_neo4j_schema
 from app.services.graph_extract import DocumentGraphPayload
 from app.services.health import retry_with_backoff
+from app.services.numerals import expand_contextual_numeral_equivalents
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,25 @@ def _row_to_version_record(row: dict, *, status_override: str | None = None, app
     )
 
 
+# Small transparent synonym map for common university wording differences.
+_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "girl": ("ladies", "women", "female"),
+    "girls": ("ladies", "women", "female"),
+    "lady": ("ladies", "girls", "women"),
+    "ladies": ("girls", "women", "female"),
+    "woman": ("ladies", "women", "girls"),
+    "women": ("ladies", "girls", "female"),
+    "boy": ("gents", "men", "male"),
+    "boys": ("gents", "men", "male"),
+    "gents": ("boys", "men", "male"),
+    "vacant": ("pending", "room", "available", "booking"),
+    "vacancy": ("pending", "room", "available", "booking"),
+    "available": ("pending", "room", "booking"),
+    "free": ("pending", "room", "available"),
+    "hostel": ("residence", "room", "booking"),
+}
+
+
 def build_safe_lucene_query(user_question: str) -> str:
     """Extract meaningful tokens and escape Lucene syntax for Neo4j full-text search."""
     tokens = _WORD_RE.findall(user_question)
@@ -176,9 +196,19 @@ def build_safe_lucene_query(user_question: str) -> str:
         for token in tokens
         if token.lower() not in _STOPWORDS and len(token) >= 2
     ]
+    seen_lower = {k.lower() for k in keywords}
+    for numeral_token in expand_contextual_numeral_equivalents(user_question):
+        if numeral_token.lower() not in seen_lower:
+            seen_lower.add(numeral_token.lower())
+            keywords.append(numeral_token)
+    for token in list(keywords):
+        for synonym in _KEYWORD_SYNONYMS.get(token.lower(), ()):
+            if synonym not in seen_lower:
+                seen_lower.add(synonym)
+                keywords.append(synonym)
     if not keywords:
         return ""
-    escaped = [_LUCENE_SPECIAL_RE.sub(r"\\\1", token) for token in keywords[:12]]
+    escaped = [_LUCENE_SPECIAL_RE.sub(r"\\\1", token) for token in keywords[:20]]
     return " OR ".join(escaped)
 
 

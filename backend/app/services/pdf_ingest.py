@@ -226,32 +226,58 @@ def _normalize_text_lines(raw_text: str) -> str:
 
 
 def _format_table_as_markdown(rows: list[list[str | None]]) -> str:
-    """Convert extracted PyMuPDF table cells into a clean Markdown pipe table."""
+    """Convert extracted PyMuPDF table cells into a clean Markdown pipe table.
+
+    Forward-fills vertically merged continuation cells (`None`) in body rows so
+    multi-row spans (Floor, Room Type, Date, Time) remain attached to every row.
+    """
     if not rows:
         return ""
 
-    cleaned_rows: list[list[str]] = []
-    for row in rows:
-        cleaned_rows.append(
-            [" ".join(str(cell or "").split()).replace("|", "/") for cell in row]
-        )
-
-    max_cols = max((len(r) for r in cleaned_rows), default=0)
+    max_cols = max((len(r) for r in rows), default=0)
     if max_cols == 0:
         return ""
 
-    padded = [r + [""] * (max_cols - len(r)) for r in cleaned_rows]
+    # Preserve None vs "" so only merged continuation cells (None) are forward-filled.
+    padded_raw: list[list[str | None]] = [
+        list(r) + [None] * (max_cols - len(r)) for r in rows
+    ]
+    cleaned_rows: list[list[str]] = []
+    last_body_value: list[str] = [""] * max_cols
+
+    for row_idx, raw_row in enumerate(padded_raw):
+        row_has_own_text = any(
+            cell is not None and " ".join(str(cell).split()) != "" for cell in raw_row
+        )
+        if not row_has_own_text:
+            continue
+
+        cleaned_row: list[str] = []
+        for col_idx, cell in enumerate(raw_row):
+            if cell is None:
+                # Only fill merged continuation cells in body rows (never headers).
+                value = last_body_value[col_idx] if row_idx > 0 else ""
+            else:
+                value = " ".join(str(cell).split()).replace("|", "/")
+                if row_idx > 0 and value:
+                    last_body_value[col_idx] = value
+            cleaned_row.append(value)
+        cleaned_rows.append(cleaned_row)
+
+    if not cleaned_rows:
+        return ""
+
     non_empty_col_indices = [
         col_idx
         for col_idx in range(max_cols)
-        if any(row[col_idx] for row in padded)
+        if any(row[col_idx] for row in cleaned_rows)
     ]
     if not non_empty_col_indices:
         return ""
 
     compact_rows = [
         [row[col_idx] for col_idx in non_empty_col_indices]
-        for row in padded
+        for row in cleaned_rows
         if any(row[col_idx] for col_idx in non_empty_col_indices)
     ]
     if not compact_rows:
@@ -518,6 +544,31 @@ def _chunk_table_markdown(table_md: str, max_table_chars: int) -> list[str]:
     return pieces
 
 
+_NOTE_START_RE = re.compile(r"^(?:notes?\b[:\s-]?|\d+[.)]\s+)", re.IGNORECASE)
+
+
+def _extract_page_heading_prefix(
+    prose_text: str, *, max_lines: int = 5, max_chars: int = 320
+) -> str:
+    """Extract short page heading lines (before NOTE/footnote blocks) to label table chunks."""
+    heading_lines: list[str] = []
+    total_chars = 0
+    for raw_line in prose_text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _NOTE_START_RE.match(line):
+            break
+        if len(line) > 100:
+            break
+        next_len = total_chars + len(line) + (1 if heading_lines else 0)
+        if len(heading_lines) >= max_lines or next_len > max_chars:
+            break
+        heading_lines.append(line)
+        total_chars = next_len
+    return "\n".join(heading_lines)
+
+
 def build_document_chunks(
     pages: list[ExtractedPage],
     *,
@@ -529,10 +580,16 @@ def build_document_chunks(
 
     for page in pages:
         chunk_idx = 0
+        heading_prefix = (
+            _extract_page_heading_prefix(page.prose_text) if page.tables_markdown else ""
+        )
+        prefix_block = f"{heading_prefix}\n\n" if heading_prefix else ""
+        table_budget = max(settings.max_table_chunk_chars - len(prefix_block), 400)
 
         for table_md in page.tables_markdown:
-            for piece in _chunk_table_markdown(table_md, settings.max_table_chunk_chars):
-                text_hash = hashlib.sha256(piece.encode("utf-8")).hexdigest()[:16]
+            for piece in _chunk_table_markdown(table_md, table_budget):
+                full_piece = f"{prefix_block}{piece}"
+                text_hash = hashlib.sha256(full_piece.encode("utf-8")).hexdigest()[:16]
                 chunk_id = f"{version_id}:p{page.page_number}:c{chunk_idx}:{text_hash}"
                 prepared.append(
                     PreparedChunk(
@@ -540,7 +597,7 @@ def build_document_chunks(
                         page_number=page.page_number,
                         chunk_index=chunk_idx,
                         chunk_type="table",
-                        text=piece,
+                        text=full_piece,
                         text_hash=text_hash,
                     )
                 )
