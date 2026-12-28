@@ -609,7 +609,6 @@ describe("University FAQ Frontend (Student & Admin)", () => {
   it("requires 2-step confirmation for reprocess, reactivate, and delete actions", async () => {
     const user = userEvent.setup();
     let reprocessCalls = 0;
-    let deleteJobCalls = 0;
     let reactivateCalls = 0;
     let deleteCalls = 0;
     let versionStatus = "RETIRED";
@@ -807,14 +806,6 @@ describe("University FAQ Frontend (Student & Admin)", () => {
           retirement_reason: "Outdated",
         });
       }
-      if (url.includes("/api/v1/admin/jobs/job-r1?confirm_delete=true") && method === "DELETE") {
-        deleteJobCalls += 1;
-        return mockJsonResponse({
-          deleted_job_id: "job-r1",
-          deleted_artifacts: true,
-          deleted_pdfs: 0,
-        });
-      }
       if (url.includes("confirm_delete=true") && method === "DELETE") {
         deleteCalls += 1;
         versionExists = false;
@@ -836,12 +827,16 @@ describe("University FAQ Frontend (Student & Admin)", () => {
 
     const sidebar = await screen.findByLabelText(/Admin services navigation/i);
 
-    // 1. 2-step confirmation for Reprocess
     await user.click(
       Array.from(sidebar.querySelectorAll("button")).find((btn) =>
         /Ingestion Job/i.test(btn.textContent || "")
       )!
     );
+
+    // Background Ingestion Jobs must NOT expose a Delete button
+    expect(screen.queryByRole("button", { name: /^Delete$/i })).not.toBeInTheDocument();
+
+    // 1. 2-step confirmation for Reprocess
     await user.click(await screen.findByRole("button", { name: /^Reprocess$/i }));
     expect(reprocessCalls).toBe(0);
     expect(await screen.findByRole("dialog", { name: /Confirm reprocess/i })).toBeInTheDocument();
@@ -852,18 +847,6 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     await user.click(await screen.findByRole("button", { name: /Confirm Reprocess/i }));
     expect(reprocessCalls).toBe(1);
     expect(await screen.findByText(/Queued reprocessing job job-r2/i)).toBeInTheDocument();
-
-    // 1b. 2-step confirmation for Delete inside Background Ingestion Jobs
-    await user.click(screen.getByRole("button", { name: /^Delete$/i }));
-    expect(deleteJobCalls).toBe(0);
-    expect(await screen.findByRole("dialog", { name: /Confirm delete job/i })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
-    expect(deleteJobCalls).toBe(0);
-
-    await user.click(screen.getByRole("button", { name: /^Delete$/i }));
-    await user.click(await screen.findByRole("button", { name: /Confirm Delete/i }));
-    expect(deleteJobCalls).toBe(1);
-    expect(await screen.findByText(/Deleted job record for Hostel Rules \(v1\)/i)).toBeInTheDocument();
 
     // 2. 2-step confirmation for Delete on a RETIRED version
     await user.click(

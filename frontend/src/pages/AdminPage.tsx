@@ -4,7 +4,6 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   approveVersionGoLive,
-  deleteIngestionJob,
   deleteVersion,
   fetchAdminProfile,
   fetchVersionGraph,
@@ -216,8 +215,6 @@ export function AdminPage() {
     title: string;
     version_label: string;
   } | null>(null);
-
-  const [deleteJobTarget, setDeleteJobTarget] = useState<IngestionJobRecord | null>(null);
 
   const [inspectedGraph, setInspectedGraph] = useState<VersionGraphResponse | null>(null);
 
@@ -459,28 +456,6 @@ export function AdminPage() {
       await refreshAdminData(token);
     } catch (err) {
       handleApiError(err, "Could not reprocess document.");
-    }
-  }
-
-  async function handleConfirmDeleteJob() {
-    if (!token || !deleteJobTarget) return;
-    setNotice(null);
-    const jobId = deleteJobTarget.job_id;
-    const label = `${deleteJobTarget.title} (${deleteJobTarget.version_label})`;
-    try {
-      const summary = await deleteIngestionJob(token, jobId);
-      setDeleteJobTarget(null);
-      if (trackedJob?.job_id === jobId) {
-        setTrackedJob(null);
-      }
-      setNotice({
-        kind: "ok",
-        text: `Deleted job record for ${label} (${summary.deleted_pdfs} PDF removed).`,
-      });
-      await refreshAdminData(token);
-    } catch (err) {
-      setDeleteJobTarget(null);
-      handleApiError(err, "Could not delete job record.");
     }
   }
 
@@ -1114,29 +1089,6 @@ export function AdminPage() {
             </div>
           )}
 
-          {deleteJobTarget && (
-            <div className="panel stack-sm" role="dialog" aria-label="Confirm delete job">
-              <h3>
-                Confirm Delete Job: {deleteJobTarget.title} ({deleteJobTarget.version_label})
-              </h3>
-              <p className="help-text">
-                Confirm: do you want to permanently delete this job history record and its saved checkpoints? Duplicate rows can be removed without affecting an ACTIVE version in Neo4j. The sole job record for an ACTIVE version cannot be deleted until retired.
-              </p>
-              <div className="row-wrap">
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => void handleConfirmDeleteJob()}
-                >
-                  Confirm Delete
-                </button>
-                <button type="button" className="btn" onClick={() => setDeleteJobTarget(null)}>
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
           {trackedJob && <JobProgressCard job={trackedJob} />}
             </section>
           )}
@@ -1209,29 +1161,6 @@ export function AdminPage() {
                   Confirm Reprocess
                 </button>
                 <button type="button" className="btn" onClick={() => setReprocessTarget(null)}>
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          {deleteJobTarget && (
-            <div className="panel stack-sm" role="dialog" aria-label="Confirm delete job">
-              <h3>
-                Confirm Delete Job: {deleteJobTarget.title} ({deleteJobTarget.version_label})
-              </h3>
-              <p className="help-text">
-                Confirm: do you want to permanently delete this job history record and its saved checkpoints? Duplicate rows can be removed without affecting an ACTIVE version in Neo4j. The sole job record for an ACTIVE version cannot be deleted until retired.
-              </p>
-              <div className="row-wrap">
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => void handleConfirmDeleteJob()}
-                >
-                  Confirm Delete
-                </button>
-                <button type="button" className="btn" onClick={() => setDeleteJobTarget(null)}>
                   Cancel
                 </button>
               </div>
@@ -1334,13 +1263,6 @@ export function AdminPage() {
                             }
                           >
                             Reprocess
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger"
-                            onClick={() => setDeleteJobTarget(job)}
-                          >
-                            Delete
                           </button>
                         </div>
                       </td>
