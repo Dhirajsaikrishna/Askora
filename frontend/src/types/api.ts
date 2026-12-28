@@ -106,6 +106,7 @@ export interface IngestionJobRecord {
   retired_by: string | null;
   retired_at: string | null;
   retirement_reason: string | null;
+  stop_requested?: boolean;
   created_at: string;
   updated_at: string;
 }

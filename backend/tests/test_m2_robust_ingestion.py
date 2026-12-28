@@ -1,5 +1,6 @@
 """Milestone 2 tests: OCR, low-confidence flags, headers/footers, tables, duplicates, resume, reprocess."""
 
+import asyncio
 import io
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -358,3 +359,90 @@ def test_reprocess_and_paginated_job_listing(tmp_path: Path) -> None:
     listing = page_res.json()
     assert listing["total"] == 2
     assert len(listing["items"]) == 1
+
+
+def test_stop_running_job_cancels_cleanly_and_resumes_from_checkpoint(tmp_path: Path) -> None:
+    """Admin can stop an in-progress ingestion job, see STOPPED status, and resume without re-extracting."""
+    from app.services.ingestion_worker import request_job_stop, run_ingestion_job
+    from app.services.jobs import create_job, update_job_stage
+    from app.services.pdf_ingest import save_pdf_safely
+
+    settings = _m2_settings(tmp_path)
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+    headers = _auth_headers(client, settings)
+
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Cancellable ingestion policy text with enough characters.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    stored_name = save_pdf_safely(settings.upload_dir, pdf_bytes)
+    job_id = "job_stop_test_01"
+    create_job(
+        settings.sqlite_db_path,
+        job_id=job_id,
+        doc_id="doc_stop_01",
+        version_id="doc_stop_01:v1",
+        title="Large Regulations",
+        version_label="v1",
+        category="regulations",
+        original_filename="large.pdf",
+        stored_filename=stored_name,
+        uploaded_by="admin_m2",
+    )
+    update_job_stage(
+        settings.sqlite_db_path,
+        job_id,
+        status="VALIDATED",
+        last_completed_step="VALIDATED",
+        page_count=1,
+    )
+
+    async def _run_and_stop() -> str:
+        embed_started = asyncio.Event()
+        never_finish = asyncio.Event()
+
+        async def _slow_embed(_texts, _settings):
+            embed_started.set()
+            await never_finish.wait()
+            return [[0.01] * 768]
+
+        with patch("app.services.ingestion_worker.embed_texts", side_effect=_slow_embed):
+            task = asyncio.create_task(run_ingestion_job(job_id, settings))
+            await embed_started.wait()
+            stopped_now = request_job_stop(job_id, settings)
+            assert stopped_now.status == "STOPPED"
+            result = await task
+            return result.status
+
+    final_status = asyncio.run(_run_and_stop())
+    assert final_status == "STOPPED"
+
+    job_after_stop = client.get(f"/api/v1/admin/jobs/{job_id}", headers=headers).json()
+    assert job_after_stop["status"] == "STOPPED"
+    assert job_after_stop["last_completed_step"] == "CHUNKED"
+
+    # Stopping an already STOPPED job returns 409 JOB_NOT_RUNNING.
+    stop_again = client.post(f"/api/v1/admin/jobs/{job_id}/stop", headers=headers)
+    assert stop_again.status_code == 409
+
+    # Resuming continues from CHUNKED -> EMBEDDED -> PENDING_REVIEW without re-extracting.
+    mock_extract = AsyncMock()
+    mock_store = AsyncMock(return_value=(False, 1))
+    with (
+        patch("app.services.ingestion_worker.extract_document_pages", new=mock_extract),
+        patch("app.services.ingestion_worker.embed_texts", new=AsyncMock(return_value=[[0.01] * 768])),
+        patch("app.services.ingestion_worker.store_document_version", new=mock_store),
+    ):
+        resumed = client.post(f"/api/v1/admin/jobs/{job_id}/resume", headers=headers)
+
+    assert resumed.status_code == 202
+    assert mock_extract.await_count == 0
+    done_job = client.get(f"/api/v1/admin/jobs/{job_id}", headers=headers).json()
+    assert done_job["status"] == "PENDING_REVIEW"
+
+    # Stopping a finished job returns 409.
+    stop_finished = client.post(f"/api/v1/admin/jobs/{job_id}/stop", headers=headers)
+    assert stop_finished.status_code == 409

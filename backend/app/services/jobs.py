@@ -66,6 +66,7 @@ class IngestionJobRecord(BaseModel):
     reactivated_by: str | None = None
     reactivated_at: str | None = None
     reactivation_reason: str | None = None
+    stop_requested: bool = False
     created_at: str
     updated_at: str
 
@@ -113,6 +114,7 @@ def _row_to_job(row: Any) -> IngestionJobRecord:
         reactivated_by=row["reactivated_by"],
         reactivated_at=row["reactivated_at"],
         reactivation_reason=row["reactivation_reason"],
+        stop_requested=bool(row["stop_requested"]) if "stop_requested" in row.keys() else False,
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
@@ -279,13 +281,17 @@ def update_job_stage(
         if current is None:
             raise AppError(status_code=404, code="JOB_NOT_FOUND", message="Ingestion job not found.")
 
+        stop_active = bool(current["stop_requested"]) if "stop_requested" in current.keys() else False
+        effective_status = "STOPPED" if stop_active else status
+        effective_error = current["error_message"] if stop_active else None
+
         conn.execute(
             """
             UPDATE ingestion_jobs
             SET status = ?,
                 last_completed_step = ?,
                 failed_step = NULL,
-                error_message = NULL,
+                error_message = ?,
                 page_count = COALESCE(?, page_count),
                 ocr_pages_json = COALESCE(?, ocr_pages_json),
                 low_confidence_pages_json = COALESCE(?, low_confidence_pages_json),
@@ -302,8 +308,9 @@ def update_job_stage(
             WHERE job_id = ?
             """,
             (
-                status,
+                effective_status,
                 last_completed_step,
+                effective_error,
                 page_count,
                 json.dumps(ocr_pages) if ocr_pages is not None else None,
                 json.dumps(low_confidence_pages) if low_confidence_pages is not None else None,
@@ -446,6 +453,68 @@ def mark_job_failed(
             WHERE job_id = ?
             """,
             (status_label, failed_step, error_message[:500], now_iso, job_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM ingestion_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+    if row is None:
+        raise AppError(status_code=404, code="JOB_NOT_FOUND", message="Ingestion job not found.")
+    return _row_to_job(row)
+
+
+def is_job_stop_requested(db_path: str, job_id: str) -> bool:
+    """Return True if an administrator requested stopping this ingestion job."""
+    with get_sqlite_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT stop_requested, status FROM ingestion_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+    if row is None:
+        return False
+    return bool(row["stop_requested"]) or str(row["status"]) == "STOPPED"
+
+
+def mark_job_stopped(db_path: str, job_id: str, *, message: str) -> IngestionJobRecord:
+    """Mark an in-progress ingestion job STOPPED while preserving checkpoints for resume."""
+    now_iso = _utc_now_iso()
+    with get_sqlite_connection(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE ingestion_jobs
+            SET status = 'STOPPED',
+                stop_requested = 1,
+                failed_step = NULL,
+                error_message = ?,
+                updated_at = ?
+            WHERE job_id = ?
+            """,
+            (message[:500], now_iso, job_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM ingestion_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+    if row is None:
+        raise AppError(status_code=404, code="JOB_NOT_FOUND", message="Ingestion job not found.")
+    return _row_to_job(row)
+
+
+def clear_job_stop_request(db_path: str, job_id: str) -> IngestionJobRecord:
+    """Clear stop_requested and reset status to last_completed_step before resuming."""
+    now_iso = _utc_now_iso()
+    with get_sqlite_connection(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE ingestion_jobs
+            SET stop_requested = 0,
+                status = last_completed_step,
+                failed_step = NULL,
+                error_message = NULL,
+                updated_at = ?
+            WHERE job_id = ?
+            """,
+            (now_iso, job_id),
         )
         row = conn.execute(
             "SELECT * FROM ingestion_jobs WHERE job_id = ?",

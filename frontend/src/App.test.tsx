@@ -870,4 +870,179 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     // Verify ACTIVE versions keep Delete disabled (must Retire first)
     expect(screen.getByRole("button", { name: /^Delete$/i })).toBeDisabled();
   });
+
+  it("stops an in-progress VALIDATED job, exposes Resume and Delete, and deletes after confirmation", async () => {
+    const user = userEvent.setup();
+    let jobStatus = "VALIDATED";
+    let jobDeleted = false;
+    let deleteJobCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = getRequestUrl(input);
+      const method = init?.method || "GET";
+
+      if (url.endsWith("/health/ready")) {
+        return mockJsonResponse({
+          status: "ready",
+          services: {
+            neo4j: { status: "ok", latency_ms: 4.0, detail: "OK", models_present: null },
+            ollama: { status: "ok", latency_ms: 9.0, detail: "OK", models_present: {} },
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/admin/login")) {
+        return mockJsonResponse({
+          access_token: "tok-stop",
+          token_type: "bearer",
+          expires_at: "2026-12-28T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/api/v1/admin/me")) {
+        return mockJsonResponse({ id: 1, username: "admin" });
+      }
+      if (url.includes("/api/v1/admin/jobs?")) {
+        return mockJsonResponse({
+          total: jobDeleted ? 0 : 1,
+          limit: 30,
+          offset: 0,
+          items: jobDeleted
+            ? []
+            : [
+            {
+              job_id: "job-big",
+              doc_id: "doc-big",
+              version_id: "doc-big:02",
+              title: "regulations",
+              version_label: "02",
+              category: "regulations",
+              original_filename: "regs.pdf",
+              stored_filename: "regs.pdf",
+              uploaded_by: "admin",
+              status: jobStatus,
+              last_completed_step: "VALIDATED",
+              failed_step: null,
+              error_message: jobStatus === "STOPPED" ? "Stopped by administrator at VALIDATED." : null,
+              page_count: 125,
+              ocr_pages: [],
+              low_confidence_pages: [],
+              needs_review: false,
+              chunk_count: 0,
+              graph_entities_count: 0,
+              graph_relations_count: 0,
+              graph_warnings: 0,
+              graph_warning_messages: [],
+              graph_chunks_done: 0,
+              graph_chunks_total: 0,
+              graph_chunks_skipped: 0,
+              effective_date: "2026-12-28",
+              academic_year: "2025-26",
+              applicable_programs: ["ALL"],
+              replaces_version_id: null,
+              approved_by: null,
+              approved_at: null,
+              retired_by: null,
+              retired_at: null,
+              retirement_reason: null,
+              created_at: "2026-12-28T00:00:00Z",
+              updated_at: "2026-12-28T00:00:00Z",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/jobs/job-big/stop") && method === "POST") {
+        jobStatus = "STOPPED";
+        return mockJsonResponse({
+          job_id: "job-big",
+          doc_id: "doc-big",
+          version_id: "doc-big:02",
+          title: "regulations",
+          version_label: "02",
+          category: "regulations",
+          original_filename: "regs.pdf",
+          stored_filename: "regs.pdf",
+          uploaded_by: "admin",
+          status: "STOPPED",
+          last_completed_step: "VALIDATED",
+          failed_step: null,
+          error_message: "Stopped by administrator at VALIDATED.",
+          page_count: 125,
+          ocr_pages: [],
+          low_confidence_pages: [],
+          needs_review: false,
+          chunk_count: 0,
+          graph_entities_count: 0,
+          graph_relations_count: 0,
+          graph_warnings: 0,
+          graph_warning_messages: [],
+          graph_chunks_done: 0,
+          graph_chunks_total: 0,
+          graph_chunks_skipped: 0,
+          effective_date: "2026-12-28",
+          academic_year: "2025-26",
+          applicable_programs: ["ALL"],
+          replaces_version_id: null,
+          approved_by: null,
+          approved_at: null,
+          retired_by: null,
+          retired_at: null,
+          retirement_reason: null,
+          created_at: "2026-12-28T00:00:00Z",
+          updated_at: "2026-12-28T00:00:05Z",
+        });
+      }
+      if (url.endsWith("/api/v1/admin/jobs/job-big?confirm_delete=true") && method === "DELETE") {
+        deleteJobCalls += 1;
+        jobDeleted = true;
+        return mockJsonResponse({
+          deleted_job_id: "job-big",
+          deleted_artifacts: true,
+          deleted_pdfs: 1,
+        });
+      }
+      if (url.includes("/api/v1/admin/versions?")) {
+        return mockJsonResponse({ total: 0, limit: 50, offset: 0, items: [] });
+      }
+      if (url.endsWith("/api/v1/admin/authority-policies")) {
+        return mockJsonResponse({ items: [] });
+      }
+      if (url.includes("/api/v1/admin/graph/pending")) {
+        return mockJsonResponse({ total: 0, limit: 30, offset: 0, items: [] });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /Admin Portal/i }));
+    await user.type(screen.getByLabelText(/^Username$/i), "admin");
+    await user.type(screen.getByLabelText(/^Password$/i), "StrongPass123!");
+    await user.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    const sidebar = await screen.findByLabelText(/Admin services navigation/i);
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Background Ingestion Jobs/i.test(btn.textContent || "")
+      )!
+    );
+
+    const stopBtn = await screen.findByRole("button", { name: /^Stop$/i });
+    await user.click(stopBtn);
+
+    expect(
+      await screen.findByText(/Stopped job regulations \(02\) at VALIDATED/i)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Resume$/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Stop$/i })).not.toBeInTheDocument();
+
+    // Only after stopping, Delete becomes available
+    await user.click(screen.getByRole("button", { name: /^Delete$/i }));
+    expect(
+      await screen.findByRole("dialog", { name: /Confirm delete stopped job/i })
+    ).toBeInTheDocument();
+    expect(deleteJobCalls).toBe(0);
+    await user.click(screen.getByRole("button", { name: /Confirm Delete/i }));
+    expect(deleteJobCalls).toBe(1);
+    expect(
+      await screen.findByText(/Deleted stopped job regulations \(02\) \(1 PDF removed\)\./i)
+    ).toBeInTheDocument();
+  });
 });

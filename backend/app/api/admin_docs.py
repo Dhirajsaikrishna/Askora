@@ -10,9 +10,10 @@ from app.api.deps import require_admin
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.services.auth import AdminUser
-from app.services.ingestion_worker import run_ingestion_job
+from app.services.ingestion_worker import request_job_stop, run_ingestion_job
 from app.services.jobs import (
     IngestionJobRecord,
+    clear_job_stop_request,
     create_job,
     delete_job_artifacts_dir,
     delete_single_job_by_id,
@@ -195,10 +196,24 @@ def get_ingestion_job(
 
 
 @router.post(
+    "/jobs/{job_id}/stop",
+    response_model=IngestionJobRecord,
+    summary="Stop a running or queued ingestion job",
+)
+def stop_ingestion_job(
+    job_id: str,
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> IngestionJobRecord:
+    """Stop an in-progress ingestion job while keeping checkpoints for later resume."""
+    return request_job_stop(job_id, settings)
+
+
+@router.post(
     "/jobs/{job_id}/resume",
     response_model=IngestionJobRecord,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Resume an interrupted or failed ingestion job",
+    summary="Resume an interrupted, stopped, or failed ingestion job",
 )
 def resume_ingestion_job(
     job_id: str,
@@ -206,7 +221,7 @@ def resume_ingestion_job(
     _admin: AdminUser = Depends(require_admin),
     settings: Settings = Depends(get_settings),
 ) -> IngestionJobRecord:
-    """Resume a FAILED or interrupted job from its last saved step checkpoint."""
+    """Resume a FAILED, STOPPED, or interrupted job from its last saved step checkpoint."""
     job = get_job(settings.sqlite_db_path, job_id)
     if job is None:
         raise AppError(status_code=404, code="JOB_NOT_FOUND", message="Ingestion job not found.")
@@ -217,8 +232,9 @@ def resume_ingestion_job(
             message=f"Job already finished processing (status: {job.status}). Use reprocess if needed.",
         )
 
+    resumed_job = clear_job_stop_request(settings.sqlite_db_path, job_id)
     background_tasks.add_task(run_ingestion_job, job_id, settings)
-    return job
+    return resumed_job
 
 
 @router.post(

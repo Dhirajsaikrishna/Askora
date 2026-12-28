@@ -241,6 +241,17 @@ export async function resumeIngestionJob(
   );
 }
 
+export async function stopIngestionJob(
+  token: string,
+  jobId: string
+): Promise<IngestionJobRecord> {
+  return requestJson<IngestionJobRecord>(
+    `/api/v1/admin/jobs/${encodeURIComponent(jobId)}/stop`,
+    { method: "POST" },
+    token
+  );
+}
+
 export async function reprocessDocument(
   token: string,
   docId: string

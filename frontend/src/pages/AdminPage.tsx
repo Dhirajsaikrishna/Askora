@@ -4,6 +4,7 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   approveVersionGoLive,
+  deleteIngestionJob,
   deleteVersion,
   fetchAdminProfile,
   fetchVersionGraph,
@@ -21,6 +22,7 @@ import {
   retireVersion,
   reviewGraphRelation,
   setStoredAdminToken,
+  stopIngestionJob,
   updateVersionMetadata,
   uploadAdminDocument,
   upsertAuthorityPolicy,
@@ -44,11 +46,21 @@ const PIPELINE_STAGES = [
   "PENDING_REVIEW",
 ];
 
+const RUNNING_JOB_STATUSES = new Set([
+  "UPLOADED",
+  "VALIDATED",
+  "EXTRACTED",
+  "CHUNKED",
+  "EMBEDDED",
+  "GRAPHED",
+]);
+
 const TERMINAL_JOB_STATUSES = new Set([
   "PENDING_REVIEW",
   "ACTIVE",
   "SUPERSEDED",
   "RETIRED",
+  "STOPPED",
 ]);
 
 type AdminTab = "console" | "upload" | "jobs" | "versions" | "governance";
@@ -69,18 +81,50 @@ function stageIndex(stepName: string): number {
 function statusBadgeClass(status: string): string {
   if (status === "ACTIVE") return "badge badge-active";
   if (status.startsWith("FAILED(") || status === "RETIRED") return "badge badge-failed";
-  if (status === "PENDING_REVIEW" || status === "SUPERSEDED") return "badge badge-pending";
+  if (status === "PENDING_REVIEW" || status === "SUPERSEDED" || status === "STOPPED") {
+    return "badge badge-pending";
+  }
   return "badge";
 }
 
-function JobProgressCard({ job }: { job: IngestionJobRecord }) {
+function JobProgressCard({
+  job,
+  onStop,
+  onDeleteStopped,
+}: {
+  job: IngestionJobRecord;
+  onStop?: (jobId: string) => void;
+  onDeleteStopped?: (job: IngestionJobRecord) => void;
+}) {
+  const isRunning = RUNNING_JOB_STATUSES.has(job.status);
+
   return (
     <div className="panel stack-sm" role="status" aria-live="polite">
-      <div className="row-wrap" style={{ justifyContent: "space-between" }}>
+      <div className="row-wrap" style={{ justifyContent: "space-between", alignItems: "center" }}>
         <h3>
           Job Progress: {job.title} ({job.version_label})
         </h3>
-        <span className={statusBadgeClass(job.status)}>{job.status}</span>
+        <div className="row-wrap" style={{ alignItems: "center" }}>
+          <span className={statusBadgeClass(job.status)}>{job.status}</span>
+          {isRunning && onStop && (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              onClick={() => onStop(job.job_id)}
+            >
+              Stop
+            </button>
+          )}
+          {job.status === "STOPPED" && onDeleteStopped && (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              onClick={() => onDeleteStopped(job)}
+            >
+              Delete
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="stage-strip" aria-label="Ingestion stages">
@@ -112,7 +156,14 @@ function JobProgressCard({ job }: { job: IngestionJobRecord }) {
         <span>Low-confidence OCR pages: {job.low_confidence_pages.length}</span>
       </div>
 
-      {job.error_message && (
+      {job.status === "STOPPED" && (
+        <div className="banner banner-warn">
+          {job.error_message || "Stopped by administrator."}{" "}
+          Click Resume in Background Ingestion Jobs to continue from {job.last_completed_step}.
+        </div>
+      )}
+
+      {job.status !== "STOPPED" && job.error_message && (
         <div className="banner banner-err">
           Failed at {job.failed_step}: {job.error_message}
         </div>
@@ -215,6 +266,9 @@ export function AdminPage() {
     title: string;
     version_label: string;
   } | null>(null);
+
+  const [deleteStoppedJobTarget, setDeleteStoppedJobTarget] =
+    useState<IngestionJobRecord | null>(null);
 
   const [inspectedGraph, setInspectedGraph] = useState<VersionGraphResponse | null>(null);
 
@@ -440,6 +494,46 @@ export function AdminPage() {
       await refreshAdminData(token);
     } catch (err) {
       handleApiError(err, "Could not resume ingestion job.");
+    }
+  }
+
+  async function handleStopJob(jobId: string) {
+    if (!token) return;
+    setNotice(null);
+    try {
+      const stopped = await stopIngestionJob(token, jobId);
+      if (trackedJob?.job_id === jobId) {
+        setTrackedJob(stopped);
+      }
+      setNotice({
+        kind: "ok",
+        text: `Stopped job ${stopped.title} (${stopped.version_label}) at ${stopped.last_completed_step}. Click Resume anytime to continue.`,
+      });
+      await refreshAdminData(token);
+    } catch (err) {
+      handleApiError(err, "Could not stop ingestion job.");
+    }
+  }
+
+  async function handleConfirmDeleteStoppedJob() {
+    if (!token || !deleteStoppedJobTarget) return;
+    setNotice(null);
+    const jobId = deleteStoppedJobTarget.job_id;
+    const label = `${deleteStoppedJobTarget.title} (${deleteStoppedJobTarget.version_label})`;
+    try {
+      const summary = await deleteIngestionJob(token, jobId);
+      setDeleteStoppedJobTarget(null);
+      if (trackedJob?.job_id === jobId) {
+        setTrackedJob(null);
+      }
+      setNotice({
+        kind: "ok",
+        text: `Deleted stopped job ${label} (${summary.deleted_pdfs} PDF removed).`,
+      });
+      await refreshAdminData(token);
+    } catch (err) {
+      setDeleteStoppedJobTarget(null);
+      handleApiError(err, "Could not delete stopped job.");
     }
   }
 
@@ -1089,7 +1183,41 @@ export function AdminPage() {
             </div>
           )}
 
-          {trackedJob && <JobProgressCard job={trackedJob} />}
+          {deleteStoppedJobTarget && (
+            <div className="panel stack-sm" role="dialog" aria-label="Confirm delete stopped job">
+              <h3>
+                Confirm Delete Stopped Job: {deleteStoppedJobTarget.title} (
+                {deleteStoppedJobTarget.version_label})
+              </h3>
+              <p className="help-text">
+                This permanently removes this stopped job record, its saved checkpoints, and its uploaded PDF (if not used by another job).
+              </p>
+              <div className="row-wrap">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void handleConfirmDeleteStoppedJob()}
+                >
+                  Confirm Delete
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setDeleteStoppedJobTarget(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {trackedJob && (
+            <JobProgressCard
+              job={trackedJob}
+              onStop={(id) => void handleStopJob(id)}
+              onDeleteStopped={(job) => setDeleteStoppedJobTarget(job)}
+            />
+          )}
             </section>
           )}
 
@@ -1167,7 +1295,41 @@ export function AdminPage() {
             </div>
           )}
 
-          {trackedJob && <JobProgressCard job={trackedJob} />}
+          {deleteStoppedJobTarget && (
+            <div className="panel stack-sm" role="dialog" aria-label="Confirm delete stopped job">
+              <h3>
+                Confirm Delete Stopped Job: {deleteStoppedJobTarget.title} (
+                {deleteStoppedJobTarget.version_label})
+              </h3>
+              <p className="help-text">
+                This permanently removes this stopped job record, its saved checkpoints, and its uploaded PDF (if not used by another job).
+              </p>
+              <div className="row-wrap">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void handleConfirmDeleteStoppedJob()}
+                >
+                  Confirm Delete
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setDeleteStoppedJobTarget(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {trackedJob && (
+            <JobProgressCard
+              job={trackedJob}
+              onStop={(id) => void handleStopJob(id)}
+              onDeleteStopped={(job) => setDeleteStoppedJobTarget(job)}
+            />
+          )}
 
           <div className="panel stack-sm">
             <h3>Ingestion Job Queue</h3>
@@ -1242,13 +1404,31 @@ export function AdminPage() {
                           >
                             Track
                           </button>
-                          {job.status.startsWith("FAILED(") && (
+                          {RUNNING_JOB_STATUSES.has(job.status) && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              onClick={() => void handleStopJob(job.job_id)}
+                            >
+                              Stop
+                            </button>
+                          )}
+                          {(job.status.startsWith("FAILED(") || job.status === "STOPPED") && (
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
                               onClick={() => void handleResume(job.job_id)}
                             >
                               Resume
+                            </button>
+                          )}
+                          {job.status === "STOPPED" && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              onClick={() => setDeleteStoppedJobTarget(job)}
+                            >
+                              Delete
                             </button>
                           )}
                           <button
