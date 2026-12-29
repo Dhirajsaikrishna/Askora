@@ -367,3 +367,77 @@ def test_ask_attributes_citation_when_small_llm_omits_marker_if_grounded(tmp_pat
     assert body["citations"][0]["page_number"] == 1
     assert body["citations"][0]["document_name"] == "Sample Academic Regulations"
 
+
+def test_ask_repairs_misattributed_source_tag_and_keeps_hallucination_guard(tmp_path: Path) -> None:
+    """When a small LLM cites [SOURCE 1] for a number present in [SOURCE 2], repair the citation; still abstain if absent from all chunks."""
+    settings = _m1_settings(tmp_path)
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+
+    chunk_1 = RetrievedChunk(
+        chunk_id="doc1:v1:p1:c0:aaa",
+        doc_id="doc1",
+        document_name="Rules",
+        version_id="doc1:v1",
+        version_label="02",
+        page_number=1,
+        chunk_index=0,
+        text="Attendance policy applies to all undergraduate programs.",
+        vector_score=0.80,
+        keyword_score=2.2,
+        rrf_score=0.032,
+        category="regulations",
+    )
+    chunk_2 = RetrievedChunk(
+        chunk_id="doc1:v1:p2:c1:bbb",
+        doc_id="doc1",
+        document_name="Rules",
+        version_id="doc1:v1",
+        version_label="02",
+        page_number=2,
+        chunk_index=1,
+        text="Students must maintain a minimum attendance of 75% in each course.",
+        vector_score=0.77,
+        keyword_score=0.9,
+        rrf_score=0.029,
+        category="regulations",
+    )
+
+    # Case 1: Model says "75% [SOURCE 1]" when 75% is actually in SOURCE 2 -> repairs to SOURCE 2.
+    with (
+        patch("app.services.qa.embed_texts", new=AsyncMock(return_value=[[0.01] * 768])),
+        patch("app.services.qa.hybrid_search_active_chunks", new=AsyncMock(return_value=[chunk_1, chunk_2])),
+        patch(
+            "app.services.qa.chat_completion",
+            new=AsyncMock(return_value="Minimum attendance is 75% [SOURCE 1]."),
+        ),
+    ):
+        res_repaired = client.post("/api/v1/ask", json={"question": "minimum attendance"})
+
+    assert res_repaired.status_code == 200
+    body_repaired = res_repaired.json()
+    assert body_repaired["abstained"] is False
+    assert "[SOURCE 2]" in body_repaired["answer"]
+    assert "[SOURCE 1]" not in body_repaired["answer"]
+    assert len(body_repaired["citations"]) == 1
+    assert body_repaired["citations"][0]["source_number"] == 2
+    assert body_repaired["citations"][0]["page_number"] == 2
+
+    # Case 2: Model invents "80% [SOURCE 1]" absent from ALL chunks -> still abstains.
+    with (
+        patch("app.services.qa.embed_texts", new=AsyncMock(return_value=[[0.01] * 768])),
+        patch("app.services.qa.hybrid_search_active_chunks", new=AsyncMock(return_value=[chunk_1, chunk_2])),
+        patch(
+            "app.services.qa.chat_completion",
+            new=AsyncMock(return_value="Minimum attendance is 80% [SOURCE 1]."),
+        ),
+    ):
+        res_bad = client.post("/api/v1/ask", json={"question": "minimum attendance"})
+
+    assert res_bad.status_code == 200
+    body_bad = res_bad.json()
+    assert body_bad["abstained"] is True
+    assert body_bad["abstention_reason"] == "UNGROUNDED_NUMBERS"
+    assert body_bad["citations"] == []
+

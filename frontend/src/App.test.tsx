@@ -1045,4 +1045,158 @@ describe("University FAQ Frontend (Student & Admin)", () => {
       await screen.findByText(/Deleted stopped job regulations \(02\) \(1 PDF removed\)\./i)
     ).toBeInTheDocument();
   });
+
+  it("opens the exact uploaded PDF per row from Versions and Actions using auth header", async () => {
+    const user = userEvent.setup();
+    const fakeTab = { opener: window as unknown, closed: false, location: { href: "" }, close: vi.fn() };
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(fakeTab as unknown as Window);
+    const createObjectUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:http://localhost/pdf-preview-1");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = getRequestUrl(input);
+      const method = init?.method || "GET";
+
+      if (url.endsWith("/health/ready")) {
+        return mockJsonResponse({
+          status: "ready",
+          services: {
+            neo4j: { status: "ok", latency_ms: 4.0, detail: "OK", models_present: null },
+            ollama: { status: "ok", latency_ms: 9.0, detail: "OK", models_present: {} },
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/admin/login")) {
+        return mockJsonResponse({
+          access_token: "tok-pdf",
+          token_type: "bearer",
+          expires_at: "2026-12-29T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/api/v1/admin/me")) {
+        return mockJsonResponse({ id: 1, username: "admin" });
+      }
+      if (url.includes("/api/v1/admin/jobs?")) {
+        return mockJsonResponse({ total: 0, limit: 30, offset: 0, items: [] });
+      }
+      if (url.includes("/api/v1/admin/versions?")) {
+        return mockJsonResponse({
+          total: 2,
+          limit: 50,
+          offset: 0,
+          items: [
+            {
+              doc_id: "doc-rules",
+              document_name: "Rules",
+              version_id: "doc-rules:02",
+              version_label: "02",
+              category: "regulations",
+              status: "ACTIVE",
+              effective_date: "2026-12-28",
+              academic_year: "2025-26",
+              applicable_programs: ["ALL"],
+              page_count: 2,
+              chunk_count: 5,
+              needs_review: false,
+              uploaded_by: "admin",
+              uploaded_at: "2026-12-28T00:00:00Z",
+              graph_entities_count: 9,
+              graph_relations_count: 3,
+              graph_warnings: 0,
+              graph_warning_messages: [],
+            },
+            {
+              doc_id: "doc-hostel",
+              document_name: "Hostel booking",
+              version_id: "doc-hostel:03",
+              version_label: "03",
+              category: "circular",
+              status: "PENDING_REVIEW",
+              effective_date: "2026-12-28",
+              academic_year: "2025-26",
+              applicable_programs: ["ALL"],
+              page_count: 2,
+              chunk_count: 7,
+              needs_review: false,
+              uploaded_by: "admin",
+              uploaded_at: "2026-12-28T00:00:00Z",
+              graph_entities_count: 14,
+              graph_relations_count: 5,
+              graph_warnings: 0,
+              graph_warning_messages: [],
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/admin/authority-policies")) {
+        return mockJsonResponse({ items: [] });
+      }
+      if (url.includes("/api/v1/admin/graph/pending")) {
+        return mockJsonResponse({ total: 0, limit: 30, offset: 0, items: [] });
+      }
+      if (url.endsWith("/api/v1/admin/versions/doc-hostel%3A03/pdf") && method === "GET") {
+        const headers = new Headers(init?.headers || {});
+        expect(headers.get("Authorization")).toBe("Bearer tok-pdf");
+        return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+          status: 200,
+          headers: { "Content-Type": "application/pdf" },
+        });
+      }
+      if (url.endsWith("/api/v1/admin/versions/doc-rules%3A02/pdf") && method === "GET") {
+        return mockJsonResponse(
+          {
+            error: {
+              code: "STORED_FILE_MISSING",
+              message: "Stored PDF file could not be found on disk.",
+              request_id: "req-404",
+              details: null,
+            },
+          },
+          404
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /Admin Portal/i }));
+    await user.type(screen.getByLabelText(/^Username$/i), "admin");
+    await user.type(screen.getByLabelText(/^Password$/i), "StrongPass123!");
+    await user.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    const sidebar = await screen.findByLabelText(/Admin services navigation/i);
+    await user.click(
+      Array.from(sidebar.querySelectorAll("button")).find((btn) =>
+        /Versions and Actions/i.test(btn.textContent || "")
+      )!
+    );
+
+    const rulesPdfBtn = await screen.findByRole("button", {
+      name: /View PDF for Rules \(02\)/i,
+    });
+    const hostelPdfBtn = screen.getByRole("button", {
+      name: /View PDF for Hostel booking \(03\)/i,
+    });
+    expect(rulesPdfBtn).toBeInTheDocument();
+    expect(hostelPdfBtn).toBeInTheDocument();
+
+    // Success flow: opens exact PDF for PENDING_REVIEW version using Bearer token (never in URL).
+    await user.click(hostelPdfBtn);
+    await waitFor(() => {
+      expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(openSpy).toHaveBeenCalledWith("", "_blank");
+    expect(fakeTab.opener).toBeNull();
+    expect(fakeTab.location.href).toBe("blob:http://localhost/pdf-preview-1");
+
+    // Error flow: missing PDF closes placeholder tab and displays error banner.
+    await user.click(rulesPdfBtn);
+    expect(
+      await screen.findByText(/STORED_FILE_MISSING: Stored PDF file could not be found on disk\./i)
+    ).toBeInTheDocument();
+    expect(fakeTab.close).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalled();
+  });
 });

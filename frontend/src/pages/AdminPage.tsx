@@ -7,6 +7,7 @@ import {
   deleteIngestionJob,
   deleteVersion,
   fetchAdminProfile,
+  fetchAdminVersionPdfBlob,
   fetchVersionGraph,
   getIngestionJob,
   getStoredAdminToken,
@@ -271,6 +272,7 @@ export function AdminPage() {
     useState<IngestionJobRecord | null>(null);
 
   const [inspectedGraph, setInspectedGraph] = useState<VersionGraphResponse | null>(null);
+  const [openingPdfVersionId, setOpeningPdfVersionId] = useState<string | null>(null);
 
   // Authority policy form state
   const [policyCat, setPolicyCat] = useState("regulations");
@@ -663,6 +665,45 @@ export function AdminPage() {
       setInspectedGraph(graph);
     } catch (err) {
       handleApiError(err, "Failed to load version knowledge graph.");
+    }
+  }
+
+  async function handleViewPdf(version: DocumentVersionItem) {
+    if (!token) return;
+    setNotice(null);
+    setOpeningPdfVersionId(version.version_id);
+
+    // Open a blank tab synchronously inside the click handler to satisfy popup blockers.
+    // Never pass the Bearer token in a URL; clear opener so the new tab stays isolated.
+    const previewTab = window.open("", "_blank");
+    if (previewTab) {
+      previewTab.opener = null;
+    }
+
+    try {
+      const blob = await fetchAdminVersionPdfBlob(token, version.version_id);
+      const pdfBlob =
+        blob.type === "application/pdf"
+          ? blob
+          : new Blob([blob], { type: "application/pdf" });
+      const blobUrl = URL.createObjectURL(pdfBlob);
+
+      if (previewTab && !previewTab.closed) {
+        previewTab.location.href = blobUrl;
+      } else {
+        window.open(blobUrl, "_blank", "noopener,noreferrer");
+      }
+      // Keep the temporary in-memory link alive long enough for the browser PDF viewer to load it.
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } catch (err) {
+      if (previewTab && !previewTab.closed) {
+        previewTab.close();
+      }
+      handleApiError(err, "Failed to open the uploaded PDF.");
+    } finally {
+      setOpeningPdfVersionId((current) =>
+        current === version.version_id ? null : current
+      );
     }
   }
 
@@ -1733,6 +1774,15 @@ export function AdminPage() {
                             onClick={() => void handleInspectGraph(v.version_id)}
                           >
                             Inspect Graph
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={openingPdfVersionId === v.version_id}
+                            aria-label={`View PDF for ${v.document_name} (${v.version_label})`}
+                            onClick={() => void handleViewPdf(v)}
+                          >
+                            {openingPdfVersionId === v.version_id ? "Opening..." : "View PDF"}
                           </button>
                         </div>
                       </td>

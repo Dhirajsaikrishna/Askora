@@ -387,6 +387,93 @@ def _attribute_supporting_chunks(
     return [idx for idx, _score in scored[:3]]
 
 
+def _repair_misattributed_sources(
+    raw_answer: str,
+    referenced_indices: list[int],
+    ungrounded_nums: list[str],
+    chunks: list[RetrievedChunk],
+    *,
+    protected_indices: set[int] | None = None,
+) -> tuple[str, list[int]] | None:
+    """Repair `[SOURCE N]` citations when a small LLM cites the wrong retrieved chunk.
+
+    Returns `(repaired_answer, repaired_indices)` ONLY when every numeric token in
+    `raw_answer` is verified inside the retrieved `chunks`. Returns `None` if any
+    number is missing from all retrieved chunks (so genuine hallucinations still abstain).
+    """
+    if _extract_ungrounded_numbers(raw_answer, chunks):
+        return None
+
+    cleaned = _SOURCE_TAG_RE.sub("", raw_answer)
+    answer_words = _content_words(cleaned)
+    remaining_missing = set(ungrounded_nums)
+    protected = protected_indices or set()
+
+    def _chunk_missing_coverage(chunk: RetrievedChunk, missing: set[str]) -> set[str]:
+        chunk_ungrounded = set(_extract_ungrounded_numbers(raw_answer, [chunk]))
+        return missing - chunk_ungrounded
+
+    added_indices: list[int] = []
+    while remaining_missing:
+        best_idx: int | None = None
+        best_covered: set[str] = set()
+        best_key: tuple[int, int, int] = (0, 0, 0)
+        for idx, chunk in enumerate(chunks, start=1):
+            if idx in added_indices:
+                continue
+            covered = _chunk_missing_coverage(chunk, remaining_missing)
+            if not covered:
+                continue
+            overlap = len(answer_words & _content_words(chunk.text))
+            # Prefer covering more missing numbers, higher word overlap, and earlier (higher-authority) rank.
+            key = (len(covered), overlap, -idx)
+            if key > best_key:
+                best_key = key
+                best_idx = idx
+                best_covered = covered
+        if best_idx is None:
+            return None
+        added_indices.append(best_idx)
+        remaining_missing -= best_covered
+
+    # Keep an originally cited source only if it grounds at least one answer number
+    # (or is protected due to a conflict), otherwise replace it with the true source.
+    answer_all_nums = {
+        m.group(0) for m in _NUMBER_TOKEN_RE.finditer(_LEADING_LIST_NUM_RE.sub("", cleaned))
+    }
+    kept_indices: list[int] = []
+    for idx in referenced_indices:
+        if idx in protected:
+            kept_indices.append(idx)
+            continue
+        chunk_missing = set(_extract_ungrounded_numbers(raw_answer, [chunks[idx - 1]]))
+        if answer_all_nums - chunk_missing:
+            kept_indices.append(idx)
+
+    final_indices: list[int] = []
+    for idx in [*kept_indices, *added_indices]:
+        if idx not in final_indices:
+            final_indices.append(idx)
+
+    if _extract_ungrounded_numbers(raw_answer, [chunks[i - 1] for i in final_indices]):
+        return None
+
+    # Rewrite inline [SOURCE N] markers so the answer text matches the corrected Citations panel.
+    if len(kept_indices) == 0 and len(added_indices) == 1:
+        repaired_answer = _SOURCE_TAG_RE.sub(f"[SOURCE {added_indices[0]}]", raw_answer)
+    else:
+        missing_tags = [
+            f"[SOURCE {idx}]"
+            for idx in added_indices
+            if idx not in referenced_indices
+        ]
+        repaired_answer = raw_answer
+        if missing_tags:
+            repaired_answer = f"{raw_answer.rstrip()} {' '.join(missing_tags)}"
+
+    return repaired_answer, final_indices
+
+
 def _make_snippet(text: str, limit: int = 240) -> str:
     single_line = " ".join(text.split())
     if len(single_line) <= limit:
@@ -564,10 +651,12 @@ async def answer_student_question(
         referenced_indices = _attribute_supporting_chunks(raw_answer, chunks)
 
     # When equal-authority conflict is detected, ensure every conflicting source is surfaced.
+    conflict_indices: set[int] = set()
     if conflicts:
         conflict_doc_ids = {(c.doc_id, c.version_label, c.page_number) for c in conflicts}
         for idx, chunk in enumerate(chunks, start=1):
             if (chunk.doc_id, chunk.version_label, chunk.page_number) in conflict_doc_ids:
+                conflict_indices.add(idx)
                 if idx not in seen:
                     seen.add(idx)
                     referenced_indices.append(idx)
@@ -590,22 +679,36 @@ async def answer_student_question(
     cited_chunks = [chunks[idx - 1] for idx in referenced_indices]
     ungrounded_nums = _extract_ungrounded_numbers(raw_answer, cited_chunks)
     if ungrounded_nums:
-        logger.warning(
-            "LLM answer contained ungrounded numeric tokens; abstaining.",
-            extra={"context": {"ungrounded_count": len(ungrounded_nums)}},
+        repaired = _repair_misattributed_sources(
+            raw_answer,
+            referenced_indices,
+            ungrounded_nums,
+            chunks,
+            protected_indices=conflict_indices,
         )
-        return AskResponse(
-            answer="I found related passages, but could not verify specific numbers or dates against the source text.",
-            abstained=True,
-            abstention_reason="UNGROUNDED_NUMBERS",
-            citations=[],
-            graph_traversal_used=graph_traversal_used,
-            graph_trigger_reason=trigger_reason if graph_traversal_used else None,
-            graph_extra_chunks_added=graph_extra_chunks_added,
-            graph_facts_used=graph_facts,
-            retrieved_sources=retrieved_sources,
-            latency_ms=round((time.perf_counter() - started) * 1000, 2),
-        )
+        if repaired is not None:
+            raw_answer, referenced_indices = repaired
+            logger.info(
+                "Repaired misattributed [SOURCE N] citation using retrieved chunk containing verified numbers",
+                extra={"context": {"repaired_sources": referenced_indices}},
+            )
+        else:
+            logger.warning(
+                "LLM answer contained ungrounded numeric tokens; abstaining.",
+                extra={"context": {"ungrounded_count": len(ungrounded_nums)}},
+            )
+            return AskResponse(
+                answer="I found related passages, but could not verify specific numbers or dates against the source text.",
+                abstained=True,
+                abstention_reason="UNGROUNDED_NUMBERS",
+                citations=[],
+                graph_traversal_used=graph_traversal_used,
+                graph_trigger_reason=trigger_reason if graph_traversal_used else None,
+                graph_extra_chunks_added=graph_extra_chunks_added,
+                graph_facts_used=graph_facts,
+                retrieved_sources=retrieved_sources,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            )
 
     final_answer = raw_answer
     if conflicts:

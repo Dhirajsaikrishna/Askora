@@ -1,9 +1,11 @@
 """Protected admin endpoints for document version approval, retirement, and authority policy."""
 
 from dataclasses import asdict
+from pathlib import Path
+import re
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
 
 from app.api.deps import require_admin
@@ -33,9 +35,11 @@ from app.services.jobs import (
     sync_version_lifecycle_in_jobs,
     update_job_version_metadata,
 )
-from app.services.pdf_ingest import validate_governance_metadata
+from app.services.pdf_ingest import read_stored_pdf_bytes, validate_governance_metadata
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin Versioning & Authority"])
+
+_SAFE_VERSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 class VersionItem(BaseModel):
@@ -177,6 +181,53 @@ async def get_version_detail(
     """Return governance metadata, OCR review status, and graph extraction warnings before Go-Live."""
     rec = await get_document_version(settings=settings, version_id=version_id)
     return _to_version_item(rec)
+
+
+@router.get(
+    "/versions/{version_id}/pdf",
+    summary="View the exact uploaded PDF for any document version (admin only)",
+    description=(
+        "Streams the stored PDF inline for authenticated administrators regardless of "
+        "lifecycle status (PENDING_REVIEW, ACTIVE, SUPERSEDED, or RETIRED)."
+    ),
+)
+def get_admin_version_pdf(
+    version_id: str,
+    _admin: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Serve the exact stored PDF bytes inline so admins can inspect uploads before or after approval."""
+    clean_version_id = version_id.strip()
+    if not _SAFE_VERSION_ID_RE.match(clean_version_id):
+        raise AppError(
+            status_code=422,
+            code="INVALID_VERSION_ID",
+            message="Invalid document version ID.",
+        )
+
+    job = find_latest_job_by_version_id(settings.sqlite_db_path, clean_version_id)
+    if job is None:
+        raise AppError(
+            status_code=404,
+            code="STORED_FILE_MISSING",
+            message="No stored PDF found for this document version.",
+        )
+
+    pdf_bytes = read_stored_pdf_bytes(settings.upload_dir, job.stored_filename)
+
+    # Strip path separators, quotes, and non-ASCII characters before building Content-Disposition.
+    raw_name = Path(job.original_filename or "document.pdf").name
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(raw_name).stem).strip("._") or "document"
+    safe_filename = f"{safe_stem[:96]}.pdf"
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.patch(

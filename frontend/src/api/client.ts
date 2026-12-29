@@ -411,3 +411,52 @@ export async function fetchVersionGraph(
     token
   );
 }
+
+/** Fetch the exact uploaded PDF bytes for any version using the admin Bearer token. */
+export async function fetchAdminVersionPdfBlob(
+  token: string,
+  versionId: string
+): Promise<Blob> {
+  const path = `/api/v1/admin/versions/${encodeURIComponent(versionId)}/pdf`;
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    throw new ApiClientError(
+      503,
+      "BACKEND_UNREACHABLE",
+      "Backend API is unreachable. Check that FastAPI is running on port 8000."
+    );
+  }
+
+  if (!response.ok) {
+    let code = `HTTP_${response.status}`;
+    let message = `Request failed with status ${response.status}.`;
+    let details: Record<string, unknown> | null = null;
+    try {
+      const errData = await response.json();
+      if (errData?.error?.code) {
+        code = String(errData.error.code);
+      }
+      if (errData?.error?.message) {
+        message = String(errData.error.message);
+      } else if (typeof errData?.detail === "string") {
+        message = errData.detail;
+      }
+      if (errData?.error?.details && typeof errData.error.details === "object") {
+        details = errData.error.details as Record<string, unknown>;
+      }
+    } catch {
+      // Keep default status error message.
+    }
+    if (response.status === 401) {
+      setStoredAdminToken(null);
+    }
+    throw new ApiClientError(response.status, code, message, details);
+  }
+
+  return await response.blob();
+}
