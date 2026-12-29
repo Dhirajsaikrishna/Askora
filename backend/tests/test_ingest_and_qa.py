@@ -279,6 +279,7 @@ def test_ask_returns_verified_citations_and_blocks_prompt_injection(tmp_path: Pa
     assert body_bad["citations"] == []
 
 
+
 def test_ask_abstains_when_no_relevant_evidence(tmp_path: Path) -> None:
     """QA endpoint abstains clearly instead of guessing when Neo4j returns no active chunks."""
     settings = _m1_settings(tmp_path)
@@ -440,4 +441,58 @@ def test_ask_repairs_misattributed_source_tag_and_keeps_hallucination_guard(tmp_
     assert body_bad["abstained"] is True
     assert body_bad["abstention_reason"] == "UNGROUNDED_NUMBERS"
     assert body_bad["citations"] == []
+
+
+def test_ask_passes_scope_metadata_and_normalizes_all_filters(tmp_path: Path) -> None:
+    """Evidence tags expose applicable_programs/academic_year and 'all' filters normalize to None."""
+    settings = _m1_settings(tmp_path)
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+
+    chunk = RetrievedChunk(
+        chunk_id="doc1:v1:p1:c0:scope",
+        doc_id="doc1",
+        document_name="Rules",
+        version_id="doc1:v1",
+        version_label="02",
+        page_number=1,
+        chunk_index=0,
+        text="Minimum attendance is 75% in every course.",
+        vector_score=0.88,
+        keyword_score=1.8,
+        rrf_score=0.031,
+        category="regulations",
+        academic_year="ALL",
+        applicable_programs=("ALL",),
+    )
+
+    mock_search = AsyncMock(return_value=[chunk])
+    mock_chat = AsyncMock(return_value="Minimum attendance is 75% [SOURCE 1].")
+    with (
+        patch("app.services.qa.embed_texts", new=AsyncMock(return_value=[[0.01] * 768])),
+        patch("app.services.qa.hybrid_search_active_chunks", new=mock_search),
+        patch("app.services.qa.chat_completion", new=mock_chat),
+    ):
+        res = client.post(
+            "/api/v1/ask",
+            json={
+                "question": "minimum attendance for b.tech",
+                "academic_year": "all",
+                "program": "ALL",
+            },
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["abstained"] is False
+    assert "75%" in body["answer"]
+    assert mock_search.await_args.kwargs["academic_year"] is None
+    assert mock_search.await_args.kwargs["program"] is None
+
+    sent_messages = mock_chat.await_args.args[0]
+    assert 'applicable_programs="ALL"' in sent_messages[0]["content"]
+    assert 'academic_year="ALL"' in sent_messages[1]["content"]
+    assert 'applicable_programs="ALL"' in sent_messages[1]["content"]
+
 

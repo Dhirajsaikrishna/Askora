@@ -36,10 +36,16 @@ export function StudentPage() {
     setLoading(true);
 
     try {
+      const trimmedYear = academicYear.trim();
+      const trimmedProgram = program.trim();
+      const normalizedYear =
+        !trimmedYear || trimmedYear.toUpperCase() === "ALL" ? null : trimmedYear;
+      const normalizedProgram =
+        !trimmedProgram || trimmedProgram.toUpperCase() === "ALL" ? null : trimmedProgram;
       const res = await askStudentQuestion({
         question: trimmed.slice(0, 500),
-        academic_year: academicYear.trim() || null,
-        program: program.trim() || null,
+        academic_year: normalizedYear,
+        program: normalizedProgram,
         use_graph: useGraph,
       });
       const turnId = `turn-${Date.now()}-${turns.length + 1}`;
@@ -112,7 +118,6 @@ export function StudentPage() {
                 type="text"
                 value={academicYear}
                 onChange={(e) => setAcademicYear(e.target.value)}
-                placeholder="2025-26"
                 maxLength={16}
               />
             </div>
@@ -124,7 +129,6 @@ export function StudentPage() {
                 type="text"
                 value={program}
                 onChange={(e) => setProgram(e.target.value)}
-                placeholder="B.Tech"
                 maxLength={32}
               />
             </div>

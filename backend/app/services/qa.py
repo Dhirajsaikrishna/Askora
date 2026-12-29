@@ -117,6 +117,7 @@ Rules you MUST obey:
 6. If the <evidence> blocks do not contain enough information to answer the question, output ONLY the exact token: INSUFFICIENT_EVIDENCE
 7. When tables or policies use Roman numerals (I, II, III, IV, V, etc.) for labels such as semesters, years, parts, units, or sections, treat them as equivalent to Arabic numbers (1, 2, 3, 4, 5, etc.).
 8. When answering from a table, state the section or heading (such as the hostel or department name) and list ALL matching rows with their key columns (such as room numbers, floor, room type, beds, dates, and times) instead of stopping at one row.
+9. When an <evidence> block has applicable_programs="ALL" and its text does not restrict the rule to a different specific program, the rule applies university-wide to all programs (including specific degrees such as B.Tech, M.Tech, etc.). Answer with the general rule and citation instead of abstaining solely because the program name is not repeated in the text.
 """
 
 
@@ -301,10 +302,12 @@ def _build_evidence_prompt(
     blocks: list[str] = []
     for idx, chunk in enumerate(chunks, start=1):
         rank = rank_map.get(chunk.category.lower(), 40)
+        programs_attr = ",".join(chunk.applicable_programs) if chunk.applicable_programs else "ALL"
         blocks.append(
             f'<evidence id="SOURCE {idx}" document="{chunk.document_name}" '
             f'version="{chunk.version_label}" category="{chunk.category}" '
             f'authority_rank="{rank}" effective_date="{chunk.effective_date}" '
+            f'academic_year="{chunk.academic_year}" applicable_programs="{programs_attr}" '
             f'page="{chunk.page_number}">\n'
             f"{chunk.text}\n"
             "</evidence>"
@@ -495,12 +498,16 @@ async def answer_student_question(
     clean_question = " ".join(question.split())
 
     inferred_year = academic_year.strip() if academic_year and academic_year.strip() else None
+    if inferred_year and inferred_year.upper() == "ALL":
+        inferred_year = None
     if inferred_year is None:
         yr_match = _ACADEMIC_YEAR_IN_Q_RE.search(clean_question)
         if yr_match:
             inferred_year = yr_match.group(1)
 
     clean_program = program.strip() if program and program.strip() else None
+    if clean_program and clean_program.upper() == "ALL":
+        clean_program = None
     cutoff_date = as_of_date or date.today().isoformat()
 
     triggered, trigger_reason = should_use_graph_traversal(clean_question)

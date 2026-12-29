@@ -1199,4 +1199,59 @@ describe("University FAQ Frontend (Student & Admin)", () => {
     expect(fakeTab.close).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalled();
   });
+
+  it("defaults student Academic year and Program filters to blank and normalizes 'all' to null", async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = getRequestUrl(input);
+      if (url.endsWith("/health/ready")) {
+        return mockJsonResponse({
+          status: "ready",
+          services: {
+            neo4j: { status: "ok", latency_ms: 8.1, detail: "OK", models_present: null },
+            ollama: { status: "ok", latency_ms: 15.2, detail: "OK", models_present: {} },
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/ask")) {
+        capturedBodies.push(JSON.parse(String(init?.body || "{}")));
+        return mockJsonResponse({
+          answer: "Minimum attendance is 75% [SOURCE 1].",
+          abstained: false,
+          abstention_reason: null,
+          conflict_detected: false,
+          conflict_details: [],
+          citations: [],
+          graph_traversal_used: false,
+          graph_trigger_reason: null,
+          graph_extra_chunks_added: 0,
+          graph_facts_used: [],
+          latency_ms: 120,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+    await screen.findByRole("status", { name: /Services ready/i });
+
+    const yearInput = screen.getByLabelText(/Academic year/i) as HTMLInputElement;
+    const programInput = screen.getByLabelText(/Program/i) as HTMLInputElement;
+    expect(yearInput.value).toBe("");
+    expect(yearInput.placeholder).toBe("");
+    expect(programInput.value).toBe("");
+    expect(programInput.placeholder).toBe("");
+
+    await user.type(yearInput, "all");
+    await user.type(programInput, "ALL");
+    await user.type(screen.getByLabelText(/Your question/i), "minimum attendance for b.tech");
+    await user.click(screen.getByRole("button", { name: /Ask Question/i }));
+
+    await waitFor(() => {
+      expect(capturedBodies).toHaveLength(1);
+    });
+    expect(capturedBodies[0].academic_year).toBeNull();
+    expect(capturedBodies[0].program).toBeNull();
+  });
 });
